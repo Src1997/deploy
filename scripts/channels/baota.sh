@@ -63,7 +63,13 @@ baota_ensure_html_site() {
 #   被面板拒绝（msg 含「环境安装制作中」）——需等待重试。
 # ★坑2（重启竞态）：RestartProject = stop + start 立即连发，旧 gunicorn 优雅
 #   退出需数秒；start 前有端口占用检查，旧进程未退时 start 被静默拒绝 → 502。
-# 兜底：restart 失败且提示制作中 → 轮询重试；重启后轮询端口，超时补 StartProject。
+# ★坑3（慢启动静默杀，2026-12-04 事故）：慢启动应用（~100s）超出面板 start
+#   的端口检查窗口，进程被面板静默杀掉——返回 status:true 但无进程。
+# 兜底：restart 失败且提示制作中 → 轮询重试；重启后长轮询端口（有进程但端口
+#   未监听 = 慢启动中继续等；无进程 = 补发一次 StartProject）→ 超时报错。
+#   进程存活按 "--port <port>" 收窄（web 进程命令行特征；同包常驻 worker
+#   不带端口参数，不会把"web 已死"误判成"慢启动中"）；
+#   BAOTA_STARTUP_TIMEOUT 可覆盖默认 180s。
 baota_restart_python() {
     local name="$1" port="${2:-}"
     local out attempt restarted
@@ -92,21 +98,30 @@ baota_restart_python() {
         esac
     fi
     if [ -n "$port" ]; then
-        local i up=0
-        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-            sleep 1
-            if ss -ltn 2>/dev/null | grep -q ":${port} "; then up=1; break; fi
+        local timeout="${BAOTA_STARTUP_TIMEOUT:-180}" waited=0 interval=3 supplemented=0
+        local up=0
+        while [ "$waited" -lt "$timeout" ]; do
+            sleep "$interval"; waited=$((waited + interval))
+            # 只认 127.0.0.1/0.0.0.0 绑定（网卡 IP 监听如 nginx 反代是假阳性）
+            if ss -ltn 2>/dev/null | grep -qE "(127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]|\*):${port} "; then up=1; break; fi
+            if ! pgrep -f -- "--port ${port}" >/dev/null 2>&1; then
+                # 无 web 进程 = start 被面板静默拒绝（坑3），补发一次
+                if [ "$supplemented" = "0" ]; then
+                    warn "无绑定 ${port} 的 web 进程残留，补 StartProject..."
+                    baota_cli start-python "$name" >/dev/null 2>&1 || true
+                    supplemented=1
+                else
+                    err "补发后进程再次退出（防双实例），日志见 /www/wwwlogs/python/${name}/"
+                    return 1
+                fi
+            fi
         done
-        if [ "$up" != "1" ]; then
-            warn "重启后 ${port} 端口 ${i}s 未监听（疑似端口竞态），补一次 StartProject..."
-            baota_cli start-python "$name" >/dev/null 2>&1 || true
-            for i in 1 2 3 4 5 6 7 8; do
-                sleep 1
-                if ss -ltn 2>/dev/null | grep -q ":${port} "; then up=1; break; fi
-            done
+        if [ "$up" = "1" ]; then
+            ok "宝塔 Python 项目已重启: $name (port=$port 就绪, 等待 ${waited}s)"
+        else
+            err "宝塔 Python 项目重启后 ${timeout}s 端口未就绪: $name (port=$port)"
+            err "日志: /www/wwwlogs/python/${name}/error.log"
         fi
-        [ "$up" = "1" ] && ok "宝塔 Python 项目已重启: $name (port=$port 就绪)" ||
-            err "宝塔 Python 项目重启后端口未就绪: $name (port=$port)"
         [ "$up" = "1" ]
         return
     fi

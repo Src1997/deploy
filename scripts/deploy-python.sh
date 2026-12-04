@@ -1036,14 +1036,101 @@ done
 # duplicate path. deploy-python.sh only handles backend services.
 
 # ── 9. Restart services ──────────────────────────────────────────────────────
-if $DO_RESTART; then
-    log "Restarting services..."
-    svc_ctl restart "${SERVICES[@]}"
-    sleep 2
+# ★BAOTA 慢启动守护（2026-12-04 事故修复）：
+#   面板 RestartProject = stop+start 立即连发，慢启动应用（financial-api ~100s）
+#   超出面板端口检查窗口 → start 被静默拒绝/杀进程，接口返回 status:true 但无
+#   进程（"重启成功"假象 → 生产宕机）。宝塔通道下显式接管整个生命周期：
+#   restart → 长轮询端口（"有进程但端口未监听"=慢启动中继续等；"无进程"=
+#   start 被面板静默拒绝，补发一次 StartProject）→ 超时 fail loud（exit 1），
+#   杜绝静默半成功。BAOTA_STARTUP_TIMEOUT 可覆盖默认 180s。
+_baota_cli_py() {
+    local cli="$script_dir/channels/baota-api.py"
+    [ -f "$cli" ] || cli="$script_dir/baota-api.py"
+    if [ ! -f "$cli" ]; then
+        err "未找到 baota-api.py（$script_dir/channels/ 与 $script_dir/ 均无）"
+        return 1
+    fi
+    python3 "$cli" "$@"
+}
 
-    # Health check
-    if curl -sf --max-time 5 "http://127.0.0.1:${API_PORT}${HEALTH_PATH}" > /dev/null 2>&1; then
-        ok "API health check passed"
+# 端口监听检查：只认 127.0.0.1 / 0.0.0.0（应用自身绑定）。
+# 不能宽匹配 ":${port} "——nginx 反代监听 10.10.0.2:5001 这类网卡 IP
+# 监听会造成"端口已就绪"假阳性（2026-12-04 实测踩坑）。
+_baota_port_up() { ss -ltn 2>/dev/null | grep -qE "(127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]|\*):${1} "; }
+
+# 进程存活检查：按目标端口收窄（--port 出现在 web 进程命令行）。
+# 不能用 PKG_DIR 全前缀——同包常驻 worker（crawler/arq/streaming）不带端口
+# 也活着，会把"web 进程已死"误判成"慢启动中"。
+_baota_app_alive() { pgrep -f -- "--port ${1}" >/dev/null 2>&1; }
+
+baota_restart_and_wait() {
+    local name="$1" port="$2"
+    local timeout="${BAOTA_STARTUP_TIMEOUT:-180}" waited=0 interval=3 supplemented=0
+    log "宝塔通道重启: $name (port=$port, 启动超时=${timeout}s)"
+    local out
+    if ! out=$(_baota_cli_py restart-python "$name" 2>&1); then
+        err "宝塔 restart-python 失败: $name"
+        err "  $out"
+        return 1
+    fi
+    while [ "$waited" -lt "$timeout" ]; do
+        sleep "$interval"; waited=$((waited + interval))
+        if _baota_port_up "$port"; then
+            ok "端口 ${port} 已监听（等待 ${waited}s）"
+            return 0
+        fi
+        if ! _baota_app_alive "$port"; then
+            if [ "$supplemented" = "0" ]; then
+                warn "无本包进程残留（start 疑被面板静默拒绝），补 StartProject..."
+                _baota_cli_py start-python "$name" >/dev/null 2>&1 || true
+                supplemented=1
+            else
+                err "补发后进程再次退出，不再重试（防双实例）"
+                err "日志: /www/wwwlogs/python/${name}/error.log"
+                return 1
+            fi
+        fi
+        # 有进程但端口未监听 = 慢启动初始化中，继续等待
+    done
+    if _baota_port_up "$port"; then return 0; fi
+    err "等待 ${timeout}s 端口 ${port} 仍未监听：慢启动超时或启动失败"
+    err "日志: /www/wwwlogs/python/${name}/error.log"
+    return 1
+}
+
+# 端口就绪后业务探活：uvicorn/gunicorn 默认启动完成后才绑端口，端口监听
+# 即接近就绪，health 轮询至多 60s 兜底
+api_health_wait() {
+    local timeout="${BAOTA_HEALTH_TIMEOUT:-60}" waited=0 interval=3
+    while [ "$waited" -lt "$timeout" ]; do
+        if curl -sf --max-time 5 "http://127.0.0.1:${API_PORT}${HEALTH_PATH}" > /dev/null 2>&1; then
+            ok "API health check passed（等待 ${waited}s）"
+            return 0
+        fi
+        sleep "$interval"; waited=$((waited + interval))
+    done
+    return 1
+}
+
+if $DO_RESTART; then
+    if [ "$_IS_BAOTA" = "1" ]; then
+        if ! baota_restart_and_wait "${SERVICES[0]}" "${API_PORT}"; then
+            err "宝塔通道重启失败 — 部署中止（代码已就位；可用 bash deploy.sh --rollback 回滚，或手动恢复后 --no-restart 重跑）"
+            exit 1
+        fi
+    else
+        log "Restarting services..."
+        svc_ctl restart "${SERVICES[@]}"
+        sleep 2
+    fi
+
+    # Health check：宝塔通道 fail loud（本事故的静默半成功必须变成显式失败）
+    if api_health_wait; then
+        :
+    elif [ "$_IS_BAOTA" = "1" ]; then
+        err "API health check failed — 部署中止"
+        err "rollback with: bash deploy.sh --rollback"
+        exit 1
     else
         warn "API health check failed — check: supervisorctl tail ${SERVICES[0]} stderr / journalctl -u ${SERVICES[0]} -n 30"
         warn "If needed, rollback with: bash deploy.sh --rollback"
