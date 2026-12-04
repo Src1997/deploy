@@ -16,6 +16,7 @@
 | server-a（阿里云 HK，121.41.44.216） | 121.41.44.216:51820 | 10.10.0.1/24 | `4hVZp8G+XBF1QYIrBudpnR2gWYrvDzpdHZBt6syrIR4=` | 51820/udp | **废弃**（2026-10-22，服务器已弃用） |
 | server-b（亿速云 HK，103.100.211.12） | 103.100.211.12:51820 | 10.10.0.2/24 | `i3T9Buyn2mLcbLHWE8WWJ/ViJ7bWKCNHlriXiC/JUUc=` | 51820/udp | 活跃（2026-10-15 建） |
 | server-c（云商学院，177.4.41.137） | 177.4.41.137:51820 | 10.10.0.3/24 | `iHW0ZTjo4rSDVJbh/BpGYOkpTcohqCup9mcIbckDWgQ=` | 51820/udp | 活跃（2026-10-19 建，buster 5.10 内核） |
+| 本机推送机（临时，Windows 工作站） | 家宽动态（2026-12-03 为 `1.192.38.10:6729`） | 10.10.0.4/24 | `54R6Y6B96LSGQcECYsgE6hVI4/rZ4uGOwWCH1oOMFlE=` | 动态 | 临时（2026-12-03 隧道通；B 白名单按当前公网 IP 放行，待发版后承载采集推送） |
 
 ## 隧道承载的业务流量
 
@@ -25,6 +26,7 @@
 | financial MT5 三表（fdw） | A 库 fdw SERVER `fin_mt5_b_srv` host → `10.10.0.2` | 5432 | B pg_hba `10.10.0.1/32` scram |
 | financial Redis（C 同 A：行情 tick / 队列取值 B） | C `.env` REDIS_HOST → `10.10.0.2`（2026-10-19） | 6379 | B pg_hba/ufw 同上 |
 | financial MT5 五表（fdw） | C 库 fdw SERVER `fin_mt5_b_srv` host → `10.10.0.2`（accounts/snapshots/deals/quotes/equity_samples） | 5432 | B pg_hba `10.10.0.3/32` scram |
+| local_agent 采集推送（临时） | 本机 10.10.0.4 → B 中继 → C 10.10.0.3 | C 443/80（待 C 发版后为 `/api/mt5-collector/ingest`） | 临时方案；换机需迁移密钥/隧道 IP、更新 B 白名单、停旧机采集器 |
 | 未来新服务 | 直接指向对端隧道 IP | — | ufw 只需 `allow in on wg0`，无需逐公网 IP 放行 |
 
 ## 防火墙三层口径（新机接入照此办理）
