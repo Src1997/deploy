@@ -54,8 +54,23 @@
 - C 的 Redis/行情：**不落本地库**，经 WireGuard（10.10.0.2）读 B 的 Redis 分发；B 的 Redis 已绑 `127.0.0.1 10.10.0.2`（`/www/server/redis/redis.conf`，改动需 `systemctl restart redis`）。
 - C 端 MT5 数据：crontab 每 10 分钟 `/opt/sync-mt5.sh`（源自 ops/sync-mt5）。
 - 防火墙：两台均为 ufw（面板「安全→防火墙」统一管理）；B 的 6379/5432 仅对家宽 IP + wg0 放行。
+- ★B 的 51820/udp（WireGuard）已改为 **Anywhere 全放行**（2026-12-14）：此前按 peer IP 白名单，家宽动态 IP 一变就把本机 peer 的握手包拦掉（症状：本机 WG 服务 Running/接口 Connected，但 `wg show` 对端 handshake 停在断网时刻；抓包见握手包到达 eth0 却无响应）。WG 自带密钥认证，非法握手包由 wg0 静默丢弃，无需 IP 白名单。排障口诀：先 `ssh serverB wg show` 看 handshake 时间 → `tcpdump -ni any udp port 51820` 看包到没到 → 到达但不响应查 ufw。
 
 ## 6. 数据库迁移红线
 
 - alembic 版本链含 mergepoint `m1g2h3i4j5k6`；**新迁移必须基于 mergepoint 之后**，否则多 head。
 - 部署钩子失败禁止降级 warn——「新代码+旧 schema」中间态不可上线。
+- ★**PG 15+ 新装机的 `public` schema 权限**（2026-12-14 VM 实证）：新版 PG 默认收回非 owner 对 `public` schema 的写权限，alembic 首次 `CREATE TABLE alembic_version` 报 `InsufficientPrivilege: permission denied for schema public`。修复：`su - postgres -c "psql -d <库名> -c 'ALTER SCHEMA public OWNER TO <部署用户>;'"`。待办：应固化进 ops/04-setup-server.sh 建库流程。
+
+## 7. MT5 本地采集推送（collector → financial-api ingest，2026-12-14）
+
+数据链：本机 MT5 终端 → mt5-local-collector（`D:\mt5-local-collector`，Windows-only，9099/health）→ HTTP push → financial-api `/api/mt5-collector/ingest`（接收端在 fin-api，**任何装了 financial-api 的机器都是潜在接收目标**）。
+
+**双目标推送**：collector 已支持 `[uploader]` 主目标 + `[uploader_secondary]` 副目标双写（2026-12-14 新增，settings.py/collector_persist.py），payload 构建一次逐目标上报，任一失败不影响另一目标。现行配置：主=B 内网 `http://10.10.0.2:15001`（WireGuard 直达），副=VM `http://192.168.31.18:8081`。副目标 token 走环境变量 `MT5_BRIDGE_UPLOADER_SECONDARY_TOKEN`（主目标为 `MT5_BRIDGE_UPLOADER_TOKEN`）。
+
+★**新机器部署 financial-api 后要接收采集推送的前置清单**（缺一步就是 401/500/403，2026-12-14 VM 逐步实证）：
+1. **插上报令牌**：`fin_data_source_configs` 加行 `source='mt5-collector', config_key='api_key', config_value='mc_...', is_secret=true`（值与 collector 侧一致；401 = 令牌无效/缓存未刷）
+2. **插服务账号**：ingest 鉴权命中预共享 key 后固定映射 `user_id='1'`（代码硬编码 `UPLOADER_KEY_USER_ID`），而 seed 用户 id 是 `seed_admin` 等字符串 → 必须在 `fin_users` 插 `id='1'` 行（如 `mt5-collector-svc`，admin 角色、密码占位不可登录），否则 bind 时 FK violation 500
+3. **登记采集账号**：POST `/api/mt5-collector/bind-account`（Bearer 采集器 key），逐账号建 `fin_user_mt5_accounts` local_agent 归属行 + `fin_mt5_accounts` 占位行（403「不是当前用户的本地采集账号」= 缺这步）
+4. **重启 financial-api**：鉴权配置走进程内 `app_config_cache`，DB 插值后必须重启（或调 invalidate）才生效
+- 待办：1-4 应固化成 ops 脚本（如 `10-setup-mt5-receiver.sh`）。
