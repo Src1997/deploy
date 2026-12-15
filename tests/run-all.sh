@@ -148,10 +148,10 @@ done <<< "$PIN_FILES"
 echo ""
 echo "── 8/9 .gitignore 密码防线 ──"
 hr
-if grep -q '^deploy\.env\.server-\*' "$DEPLOY_ROOT/.gitignore" 2>/dev/null; then
-    pass ".gitignore 忽略 deploy.env.server-*"
+if grep -q '^deploy\.env\.server\*' "$DEPLOY_ROOT/.gitignore" 2>/dev/null; then
+    pass ".gitignore 忽略 deploy.env.server*（含 serverA-win）"
 else
-    bad ".gitignore 缺少 deploy.env.server-* 通配（明文密码可能入库）"
+    bad ".gitignore 缺少 deploy.env.server* 通配（明文密码可能入库）"
 fi
 if git -C "$DEPLOY_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
     TRACKED=$(git -C "$DEPLOY_ROOT" ls-files -- 'deploy.env*' ':!deploy.env.example')

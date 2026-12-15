@@ -41,7 +41,7 @@ routes = [
   dist_dir = "dist"
   artifact = "financial-web-dist.tar.gz"
 
-# 管理后台
+# 管理后台前端 SPA（与 C 端同为 kind=frontend，不是 API 后端）
 [[components]]
 id = "financial-admin"
 kind = "frontend"
@@ -59,7 +59,7 @@ routes = [
   dist_dir = "dist"
   artifact = "financial-admin-dist.tar.gz"
 
-# FastAPI 后端 (Python)
+# FastAPI 后端 (Python；与两个前端站点严格区分)
 [[components]]
 id = "financial-api"
 kind = "python"

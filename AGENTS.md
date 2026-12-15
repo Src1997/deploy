@@ -61,7 +61,7 @@ deploy/
       07-clone-source-data.sh # 源数据克隆
       08-cleanup-baota.sh     # 宝塔部署清场（通道切换/恢复初始状态；与 01 对位）
       sync-mt5.sh             # MT5 五表同步（C 服务器 cron）
-      bootstrap-winvm.ps1     # Windows 新机初始化（2026-12-08：站点/槽位/Python项目壳/面板原生PG15.1接管+密码对齐/自检；★OS 版本硬门槛：仅 2019/2016 放行）
+      bootstrap-winvm.ps1     # Windows 初始化：站点/SPA+API+admin 槽位/Python 项目/PG 接管或 -SkipPG 校验/域名登记/自检
       log-audit.sh / log-hygiene.sh / setup-wireguard.sh
       wsl-*.ps1 / wsl-autostart.sh
     tools/                 # 工具脚本（探针与生成器）
@@ -110,6 +110,7 @@ bash deploy.sh → core/ + kind/ + channel/ → 部署/回滚/状态/日志
 7. **部署通道隔离**：宝塔原生（BAOTA_MODE=1，python/java/前端三类）与旧链路（systemd+nginx）二选一；docker 与宝塔不共存，不做混合模式。
 8. **最小 diff**：每次改动聚焦一个关注点，不混合无关变更。
 9. **不主动 commit**：除非用户明确要求。
+10. **Windows 路径与 MT5 隔离**：不得把 `C:\BtSoft`、`C:\deploy`、`C:\wwwroot` 或某个固定 Python 用户目录散写进通用脚本；用 `BT_SOFT_ROOT`/`PROJECT_BASE`/`PACKAGES_DIR`/`PG_ROOT`/`WIN_PYTHON` 与服务路径解析。MT5 桥的机器配置、账号文件、上报 Token 不进包；user-session 启动走通用 `win-<id>-runner.ps1` + `WIN_TASK_<ID>` 交互任务。**纯 Windows 服务器用 `MT5_DEPLOY_MODE=server-db`（账号入库、直接写库、关 uploader）；客户本机才用 `local-http` + accounts.json/Token，禁止混用。** 详细故障口径见 `docs/baota-win-manual.md` §9.1、§10.1。
 
 ## 关键文件索引
 

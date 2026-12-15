@@ -60,9 +60,22 @@
 
 - alembic 版本链含 mergepoint `m1g2h3i4j5k6`；**新迁移必须基于 mergepoint 之后**，否则多 head。
 - 部署钩子失败禁止降级 warn——「新代码+旧 schema」中间态不可上线。
-- ★**PG 15+ 新装机的 `public` schema 权限**（2026-12-14 VM 实证）：新版 PG 默认收回非 owner 对 `public` schema 的写权限，alembic 首次 `CREATE TABLE alembic_version` 报 `InsufficientPrivilege: permission denied for schema public`。修复：`su - postgres -c "psql -d <库名> -c 'ALTER SCHEMA public OWNER TO <部署用户>;'"`。待办：应固化进 ops/04-setup-server.sh 建库流程。
+- ★**PG 15+ 新装机的 `public` schema 权限**（2026-12-14 VM 实证）：新版 PG 默认收回非 owner 对 `public` schema 的写权限，alembic 首次 `CREATE TABLE alembic_version` 报 `InsufficientPrivilege: permission denied for schema public`。修复：`su - postgres -c "psql -d <库名> -c 'ALTER SCHEMA public OWNER TO <部署用户>;'"`。待办：应固化进 ops/04-setup-server.sh 建库流程（Linux 脚本不在本次 Windows 变更中修改）。
 
-## 7. MT5 本地采集推送（collector → financial-api ingest，2026-12-14）
+## 7. MT5 两种部署模式（2026-12-15 明确隔离）
+
+### 7.1 纯 Windows 服务器：DB 直写（A 机 `204.12.234.50`）
+
+MT5 终端、桥、financial-api、PostgreSQL 同机时，**不使用**客户本地 HTTP ingest：
+
+- `accounts_from_db=true`、`persist_to_db=true`、`uploader.enabled=false`、`reuse_session=false`。
+- 账号密码以 `EA_MT5_PASSWORD_FERNET_KEY` 加密存 `fin_mt5_accounts`；API `.env` 与桥 `MT5_BRIDGE_FERNET_KEY` 必须同源，已有密文禁止轮换。
+- 账号归属为 `remote_bridge`；`status=1`、`dashboard_visible=true`，用户归属 `active/visible/ingest_enabled=true`。
+- 桥直接写快照、成交、持仓等表；不依赖 `accounts.json`、uploader token 或 `mt5-collector` 数据源 Key。
+- `ea.default_login` 可指定默认账号；`ea.visible_logins=[]` 对匿名游客表示“未设置服务器白名单=全部活跃账号”，但登录用户无归属时的空集合仍表示无权限，二者不得混用。
+- Windows 收敛入口：`scripts/ops/configure-mt5-server-db.ps1`；首次账号导入用 `mt5-bridge/scripts/migrate_password_encrypt.py --accounts-json ...`，详见 `docs/baota-win-manual.md` §9.1。
+
+### 7.2 客户本地采集推送（collector → financial-api ingest，2026-12-14）
 
 数据链：本机 MT5 终端 → mt5-local-collector（`D:\mt5-local-collector`，Windows-only，9099/health）→ HTTP push → financial-api `/api/mt5-collector/ingest`（接收端在 fin-api，**任何装了 financial-api 的机器都是潜在接收目标**）。
 

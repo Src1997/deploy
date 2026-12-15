@@ -10,7 +10,7 @@
 
       nginx 站点/反代   → 宝塔（面板 API 校验；routing 面板所有权，脚本只验证）
       python hosting=service → 宝塔 Python 项目 = 原生 Windows 服务
-                               python_site_<id>（wrapper: C:\BtSoft\python_site\<id>\service.exe），
+                               python_site_<id>（wrapper: <BtSoft>\python_site\<id>\service.exe），
                                重启/状态直接操作该服务（与面板操作语义等价，2026-11-25 实证）
       python hosting=user-session → 用户会话后台进程（MT5 IPC，同 win 通道）；
                                由宝塔计划任务「MT5桥守护」每 5 分钟 curl 9199/health 兜底
@@ -81,6 +81,60 @@ if ($Help -or ($Components.Count -eq 0 -and -not ($Status -or $List -or $History
 # ══════════════════════════════════════════════════════════════════
 $script:Cfg = [ordered]@{}
 
+function Save-DeployEnvValue([string]$Key, [string]$Value) {
+    # 仅更新受控 deploy.env 中单个键；不打印值，不重写其他注释/密钥。
+    $path = $script:EnvPath
+    $raw = Read-TextFile $path
+    $pattern = '(?m)^\s*' + [regex]::Escape($Key) + '\s*=.*$'
+    if ([regex]::IsMatch($raw, $pattern)) {
+        $raw = [regex]::Replace($raw, $pattern, "$Key=$Value", 1)
+    } else {
+        if (-not $raw.EndsWith("`n")) { $raw += "`n" }
+        $raw += "$Key=$Value`n"
+    }
+    Write-TextFile -Path $path -Value $raw -NoNewline
+    $script:Cfg[$Key] = $Value
+}
+
+function Ensure-ApiMt5FernetKey([string]$ApiEnvPath) {
+    # 与 API 现有 key 保持单一事实源：API 已有值优先；否则使用/生成 deploy.env 值。
+    # 任何不一致都 fail loud，绝不轮换已有密文的密钥。
+    $deployKey = [string]$script:Cfg['EA_MT5_PASSWORD_FERNET_KEY']
+    $apiKey = ''
+    if (Test-Path $ApiEnvPath) {
+        $apiValues = @{}
+        foreach ($line in (Read-TextFile $ApiEnvPath) -split "`r?`n") {
+            if ($line -match '^\s*EA_MT5_PASSWORD_FERNET_KEY\s*=\s*(.*)$') {
+                $apiKey = $Matches[1].Trim().Trim('"').Trim("'")
+            }
+        }
+    }
+    if ($apiKey -and $deployKey -and $apiKey -ne $deployKey) {
+        W-Err 'EA_MT5_PASSWORD_FERNET_KEY 在 API .env 与受控 deploy.env 中不一致；禁止自动轮换。'
+        W-Info '请人工确认唯一正确密钥（丢失后无法解密 fin_mt5_accounts.password），统一两处后重跑。'
+        return $null
+    }
+    if (-not $apiKey -and $deployKey) { $apiKey = $deployKey }
+    if (-not $apiKey) {
+        $pythonForKeys = if ($script:WinPython -and (Test-Path $script:WinPython)) { $script:WinPython } else { 'python' }
+        $apiKey = (& $pythonForKeys -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())' 2>$null | Select-Object -Last 1)
+        if ($LASTEXITCODE -ne 0 -or $apiKey -notmatch '^[A-Za-z0-9_-]{43}=$') {
+            # 新机系统 Python 可能尚未装 cryptography；用 .NET 生成等价的 urlsafe base64 32 字节。
+            $bytes = [byte[]]::new(32)
+            # RandomNumberGenerator.Fill 仅较新 .NET 提供；Create/GetBytes 兼容 PS5.1。
+            $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+            try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+            $apiKey = [Convert]::ToBase64String($bytes).Replace('+', '-').Replace('/', '_')
+        }
+    }
+    if ($apiKey -notmatch '^[A-Za-z0-9_-]{43}=$') {
+        W-Err 'EA_MT5_PASSWORD_FERNET_KEY 格式无效（应为 Fernet urlsafe base64 的 44 字符密钥）'
+        return $null
+    }
+    if ($deployKey -ne $apiKey) { Save-DeployEnvValue 'EA_MT5_PASSWORD_FERNET_KEY' $apiKey; W-OK '已将 API 现有 MT5 Fernet 密钥同步到受控 deploy.env（不输出密钥）' }
+    return $apiKey
+}
+
 function Load-DeployBaotaWinEnv {
     # 搜索链：-EnvFile > $DeployRoot\deploy.env.<target> > .\deploy.env.<target>
     $candidates = @()
@@ -128,9 +182,10 @@ function Load-DeployBaotaWinEnv {
     # PROJECT_BASE（Windows 路径形态，统一反斜杠）
     $script:ProjectBase = ($script:Cfg['PROJECT_BASE'] -replace '/', '\').TrimEnd('\')
     if (-not $script:ProjectBase) {
-        W-Err "env 缺少 PROJECT_BASE（Windows 形态，如 C:/wwwroot/project）"
+        W-Err "env 缺少 PROJECT_BASE（Windows 形态，如 D:/wwwroot/project）"
         exit 1
     }
+    $script:EnvPath = $envPath
     W-OK "环境装载: $envPath"
     W-Info "PROJECT_BASE = $script:ProjectBase"
     W-Info "通道         = baota-win（宝塔面板 + 原生服务，NSSM 已退役）"
@@ -246,6 +301,15 @@ function Invoke-BtApi {
 }
 
 # ── 宝塔 Python 项目服务名（原生 Windows 服务，wrapper service.exe）──
+function Get-BtSoftRoot {
+    # 面板可装任意盘/任意目录。优先级：env BT_SOFT_ROOT → nginx conf 反推 →
+    # btPanel 服务路径反推 → 各固定磁盘 \BtSoft → 系统盘默认值。
+    if ($script:BtSoftRoot) { return $script:BtSoftRoot }
+    $script:BtSoftRoot = Resolve-BtSoftRoot -ConfiguredRoot $script:Cfg['BT_SOFT_ROOT'] `
+        -NginxConf $script:Cfg['BT_NGINX_CONF']
+    return $script:BtSoftRoot
+}
+
 function Get-PyServiceName {
     param([Parameter(Mandatory)][string]$CompId)
     # 显式映射优先（BT_PY_SERVICE_MAP=id=服务名,id=服务名），缺省 = 前缀 + id
@@ -305,8 +369,26 @@ $script:AdapterRegistry = @{
 }
 
 function Resolve-BtAdapter {
-    # 返回适配器 id；面板不可达返回 'unreachable'
-    try { $null = Invoke-BtApi -Path 'config/get_config' } catch { return 'unreachable' }
+    # 返回适配器 id；只有签名请求得到可解析的成功响应才视为面板可达。
+    # 不以 config/get_config 单独判活：不同面板构建的配置路由可能不同。
+    $apiOk = $false
+    try {
+        $config = Invoke-BtApi -Path 'config/get_config'
+        if ($null -ne $config) { $apiOk = $true }
+    } catch { }
+    if (-not $apiOk) {
+        try {
+            $probe = Invoke-BtApi -Path 'site/add_site' -Params @{ __probe__ = '1' }
+            # 412/参数错误也说明签名、路由和控制器均正常。
+            if ($null -ne $probe) { $apiOk = $true }
+        } catch {
+            $resp = $_.Exception.Response
+            if (-not $resp -or [int]$resp.StatusCode -eq 404) { return 'unreachable' }
+            # 412/500 等 HTTP 错误由 Test-BtRoute 继续用于代际识别。
+            $apiOk = $true
+        }
+    }
+    if (-not $apiOk) { return 'unreachable' }
     if (Test-BtRoute 'site/add_site') { return 'modern-go' }
     if (Test-BtRoute 'site/AddSite') { return 'legacy-go' }
     return 'unknown'
@@ -355,7 +437,9 @@ function Assert-BtPreflight {
             if ($hosting -ne 'service') {
                 # ── D4：user-session 组件预检 ──
                 $pathsUs = Get-CompPaths $comp
-                $taskName = $id
+                $envKey = $id.ToUpperInvariant().Replace('-', '_')
+                $taskName = $script:Cfg["WIN_TASK_$envKey"]
+                if (-not $taskName) { $taskName = $id }
                 # ★PS5.1 + $ErrorActionPreference='Stop'：schtasks 查询不存在的任务会把
                 #   stderr 当 NativeCommandError 抛出（"系统找不到指定的文件"），
                 #   必须 try/catch 兜住，否则首次部署 user-session 组件必挂（2026-12-08 实证）
@@ -394,7 +478,7 @@ function Assert-BtPreflight {
                 continue
             }
             $svc = Get-PyServiceName -CompId $id
-            $reg = Join-Path 'C:\BtSoft\python_site' "$id\service.json"
+            $reg = Join-Path (Join-Path (Get-BtSoftRoot) 'python_site') "$id\service.json"
             if (-not (Test-Path $reg)) {
                 W-Err "宝塔 Python 项目未登记: $reg（请先在面板创建 Python 项目，名 = $id）"
                 return $false
@@ -407,10 +491,11 @@ function Assert-BtPreflight {
         }
 
         # ── 状态门（2026-12-08：部署/升级前强制体检，防"带病部署"）──
-        # 1) 磁盘：剩余 < 2GB 直接拒绝（venv/pip/备份都可能写满盘）
-        $cDrive = Get-PSDrive C -ErrorAction SilentlyContinue
-        if ($cDrive -and ($cDrive.Free / 1GB) -lt 2) {
-            W-Err ("磁盘剩余 {0:N1} GB < 2GB —— 拒绝部署（先清理 backup/logs）" -f ($cDrive.Free / 1GB))
+        # 1) 磁盘：部署目录所在盘剩余 < 2GB 直接拒绝（venv/pip/备份都可能写满盘）
+        $projectRoot = [System.IO.Path]::GetPathRoot($script:ProjectBase)
+        $projectDrive = [System.IO.DriveInfo]::new($projectRoot)
+        if ($projectDrive.IsReady -and ($projectDrive.AvailableFreeSpace / 1GB) -lt 2) {
+            W-Err ("磁盘 {0} 剩余 {1:N1} GB < 2GB —— 拒绝部署（先清理 backup/logs）" -f $projectDrive.Name, ($projectDrive.AvailableFreeSpace / 1GB))
             return $false
         }
         # 2) Python 基座 3.11+（tomllib 依赖；面板 PyPy 不算）
@@ -426,18 +511,29 @@ function Assert-BtPreflight {
         $pyIds = @($CompIds | Where-Object { $script:CompMap[$_].kind -eq 'python' })
         if ($pyIds) {
             $pgSvcName = if ($script:Cfg['PG_SERVICE_NAME']) { $script:Cfg['PG_SERVICE_NAME'] } else { 'postgresql-x64-16' }
-            $pgRoot = if ($script:Cfg['PG_ROOT']) { ($script:Cfg['PG_ROOT'] -replace '/', '\') } else { 'C:\BtSoft\pgsql\16' }
+            $pgRoot = if ($script:Cfg['PG_ROOT']) { ($script:Cfg['PG_ROOT'] -replace '/', '\') } else { Join-Path (Get-BtSoftRoot) 'pgsql\16' }
             $pgSvc = Get-Service $pgSvcName -ErrorAction SilentlyContinue
             if (-not $pgSvc -or $pgSvc.Status -ne 'Running') {
                 W-Err "PG 服务 $pgSvcName 未运行 —— 迁移/写库必败，先修复 PG（bootstrap -Apply）"
                 return $false
             }
-            $pv = & (Join-Path $pgRoot 'bin\psql.exe') -U postgres -h 127.0.0.1 -p 5432 -d postgres -tAc 'SELECT version();' 2>$null
-            if ($pv -notmatch 'PostgreSQL 1[5-9]') {
-                W-Err "PG 版本不满足（需 15+，实测: $($pv.Trim())）"
+            $pgUser = if ($script:Cfg['PG_USER']) { $script:Cfg['PG_USER'] } else { 'postgres' }
+            $previousPgPassword = $env:PGPASSWORD
+            $previousPgConnectTimeout = $env:PGCONNECT_TIMEOUT
+            if ($script:Cfg['PG_PASSWORD']) { $env:PGPASSWORD = $script:Cfg['PG_PASSWORD'] }
+            $env:PGCONNECT_TIMEOUT = '5'
+            try {
+                $pv = & (Join-Path $pgRoot 'bin\psql.exe') -w -U $pgUser -h 127.0.0.1 -p 5432 -d postgres -tAc 'SELECT version();' 2>$null
+                $pgExit = $LASTEXITCODE
+            } finally {
+                $env:PGPASSWORD = $previousPgPassword
+                $env:PGCONNECT_TIMEOUT = $previousPgConnectTimeout
+            }
+            if ($pgExit -ne 0 -or $pv -notmatch 'PostgreSQL (?:1[5-9]|[2-9]\d)') {
+                W-Err "PG 版本/连接不满足（需 15+，用户 $pgUser，实测: $($pv.Trim())）——检查 PG_ROOT/PG_USER/PG_PASSWORD"
                 return $false
             }
-            W-OK ("状态门：PG 运行中，{0}" -f ($pv.Trim()))
+            W-OK ("状态门：PG 运行中（$pgUser），{0}" -f ($pv.Trim()))
         }
         # 4) 当前已部署版本盘点（升级路径可见 from → 包内 VERSION）
         foreach ($id in $CompIds) {
@@ -450,7 +546,7 @@ function Assert-BtPreflight {
     } catch {
         W-Err "宝塔前置校验失败: $($_.Exception.Message)"
         W-Info "检查：面板服务 btPanel 运行？BT_PANEL_URL/BT_API_TOKEN 正确？API 密钥 limit_addr 含 127.0.0.1？"
-        W-Info "★重装面板后 API 密钥会变：读目标机 C:\BtSoft\panel\config\api.json 的 token 回填 env BT_API_TOKEN；"
+        W-Info "★重装面板后 API 密钥会变：读目标机 $(Join-Path (Get-BtSoftRoot) 'panel\config\api.json') 的 token 回填 env BT_API_TOKEN；"
         W-Info "★或直接跑新机初始化 scripts\ops\bootstrap-winvm.ps1（自动读取并回填密钥）"
         return $false
     }
@@ -618,7 +714,7 @@ function channel_python_install {
 
     # service 形态：宝塔 Python 项目（原生 Windows 服务），登记必须已存在
     $svc = Get-PyServiceName -CompId $Id
-    $reg = Join-Path 'C:\BtSoft\python_site' "$Id\service.json"
+    $reg = Join-Path (Join-Path (Get-BtSoftRoot) 'python_site') "$Id\service.json"
     if (-not (Test-Path $reg)) {
         W-Err "宝塔 Python 项目未登记: $reg"
         W-Info "请在面板 → Python项目 创建项目（名 = $Id，项目路径 = $PkgDir，"
@@ -633,6 +729,50 @@ function channel_python_install {
     # service.json 的 shell 命令指向 PKG_DIR\.venv，无需在此改写
     W-OK "$Id 托管形态 = 宝塔 Python 项目（服务 $svc，登记文件在位）"
     return $true
+}
+
+function Set-BtPythonProjectCommand {
+    param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][string]$PkgDir)
+
+    $comp = $script:CompMap[$Id]
+    $cmdWin = [string]$comp.process.cmdWin
+    if (-not $cmdWin) {
+        W-Err "组件 $Id 未配置 process.cmd_win，无法同步宝塔启动命令"
+        return $false
+    }
+    $cmdWin = $cmdWin -replace '/', '\'
+    $reg = Join-Path (Join-Path (Get-BtSoftRoot) 'python_site') "$Id\service.json"
+    if (-not (Test-Path $reg)) {
+        W-Err "宝塔 Python 项目登记不存在: $reg"
+        return $false
+    }
+
+    try {
+        $json = Read-TextFile $reg | ConvertFrom-Json
+        $changed = $json.shell -ne $cmdWin
+        $json.shell = $cmdWin
+        if (-not $json.envs) { $json.envs = @() }
+        $dirEntry = "DIR=$PkgDir"
+        $dirFound = $false
+        for ($i = 0; $i -lt @($json.envs).Count; $i++) {
+            if ([string]$json.envs[$i] -match '^DIR=') {
+                $json.envs[$i] = $dirEntry
+                $dirFound = $true
+            }
+        }
+        if (-not $dirFound) { $json.envs = @($json.envs) + $dirEntry }
+        if ($changed -or -not $dirFound) {
+            $content = $json | ConvertTo-Json -Depth 8
+            [IO.File]::WriteAllText($reg, $content, (New-Object Text.UTF8Encoding $false))
+            W-OK "宝塔启动命令已同步: $Id → $cmdWin"
+        } else {
+            W-Info "宝塔启动命令已是目标值: $Id"
+        }
+        return $true
+    } catch {
+        W-Err "同步 service.json 失败: $reg —— $($_.Exception.Message)"
+        return $false
+    }
 }
 
 function channel_python_restart {
@@ -668,6 +808,29 @@ function channel_python_restart {
                 if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { break }
             }
         }
+        # 机器专属包装脚本负责注入 uploader token/Redis 密码等不进包的环境变量。
+        # 配置后由计划任务以交互用户运行，避免 SSH SYSTEM 会话无法使用 MT5 IPC。
+        $runner = $script:Cfg["WIN_RUNNER_$($Id.ToUpperInvariant().Replace('-', '_'))"]
+        if ($runner -and (Test-Path $runner)) {
+            $taskName = $script:Cfg["WIN_TASK_$($Id.ToUpperInvariant().Replace('-', '_'))"]
+            if ($taskName) {
+                & schtasks.exe /end /tn $taskName 2>$null | Out-Null
+                & schtasks.exe /run /tn $taskName | Out-Null
+            } else {
+                Start-Process -FilePath 'powershell.exe' `
+                    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $runner) `
+                    -WindowStyle Hidden
+            }
+            for ($i = 0; $i -lt 30; $i++) {
+                Start-Sleep -Seconds 1
+                if (-not $port -or (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
+                    W-OK "$Id 已通过机器包装脚本启动: $runner"
+                    return $true
+                }
+            }
+            W-Err "包装脚本执行后端口 $port 未监听: $runner"
+            return $false
+        }
         return (Start-UserSessionProc -Svc $Id -PkgDir $paths.PkgDir -CmdWin $cmdWin)
     }
 
@@ -676,17 +839,36 @@ function channel_python_restart {
     # 会留孤儿 uvicorn 占端口，必须显式在 stop 后清理再 start。
     $svc = Get-PyServiceName -CompId $Id
     if (-not (Assert-Admin)) { return $false }
+    if (-not (Set-BtPythonProjectCommand -Id $Id -PkgDir $paths.PkgDir)) { return $false }
     W-Step "重启宝塔 Python 项目服务: $svc"
     $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
-        Stop-Service -Name $svc -Force -ErrorAction Stop
+        # Stop-Service 在部分 wrapper 上会无限等待 SCM；改为 sc.exe 请求停止
+        # + 有界轮询，超时后按端口清理孤儿，保证部署不会永久持锁。
+        & sc.exe stop $svc | Out-Null
+        for ($i = 0; $i -lt 20; $i++) {
+            $svcState = Get-Service -Name $svc -ErrorAction SilentlyContinue
+            if (-not $svcState -or $svcState.Status -eq 'Stopped') { break }
+            Start-Sleep -Milliseconds 500
+        }
+        $svcState = Get-Service -Name $svc -ErrorAction SilentlyContinue
+        if ($svcState -and $svcState.Status -ne 'Stopped') {
+            W-Warn "服务 10s 内未停止（当前 $($svcState.Status)）——继续清理端口并强制启动"
+        }
     } catch {
-        W-Warn "Stop-Service 失败（可能未运行）: $($_.Exception.Message)"
+        W-Warn "停止服务异常（可能未运行）: $($_.Exception.Message)"
     }
-    Start-Sleep -Seconds 2
+    Start-Sleep -Seconds 1
     if ($port) { Stop-PortOrphans -Port $port }
     try {
-        Start-Service -Name $svc -ErrorAction Stop
+        & sc.exe start $svc | Out-Null
+        $startOk = $false
+        for ($i = 0; $i -lt 20; $i++) {
+            $svcState = Get-Service -Name $svc -ErrorAction SilentlyContinue
+            if ($svcState -and $svcState.Status -eq 'Running') { $startOk = $true; break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $startOk) { throw "服务在 10s 内未进入 Running" }
     } catch {
         $ErrorActionPreference = $prev
         W-Err "服务启动失败: $svc —— 查看宝塔项目日志（-Logs $Id）"
@@ -698,13 +880,13 @@ function channel_python_restart {
     # arq worker（BaoTa 按进程树/venv 清理）——worker 守护任务最长 5 分钟才兜底，
     # 期间 /health/detailed 因 arq 心跳缺失 degraded。部署收尾立即触发一次
     # worker 守护（幂等：进程存活则 no-op），消除该 degraded 窗口。
-    $workerGuard = 'C:\deploy\scripts\win-worker-guard.ps1'
+    $workerGuard = Join-Path $ScriptsDir 'win-worker-guard.ps1'
     if (Test-Path $workerGuard) {
         try {
             # w4（2026-11-27）：守护带部署窗口豁免（90s 内有包文件写入则跳过）。
             # 收尾触发时包复制已完成，写入 nowait 标记让守护本轮豁免 mtime 检查
             # （守护脚本消费后即删除），否则刚解压完的包会被误判为 mid-deploy。
-            New-Item -ItemType File -Path 'C:\deploy\scripts\worker-guard.nowait' -Force | Out-Null
+            New-Item -ItemType File -Path (Join-Path $ScriptsDir 'worker-guard.nowait') -Force | Out-Null
             & powershell -NoProfile -ExecutionPolicy Bypass -File $workerGuard | Out-Null
             W-Info "worker 守护已触发（arq/streaming 存活检查 + 按需拉起，本轮豁免部署窗口检查）"
         } catch {
@@ -801,12 +983,12 @@ function channel_status {
 
 function channel_logs {
     param([Parameter(Mandatory)][string]$Svc, [string]$Mode = "50")
-    # 日志定位：service 形态 → 宝塔项目日志优先（C:\BtSoft\python_site\<id>\logs）；
+    # 日志定位：service 形态 → 宝塔项目日志优先（<BtSoft>\python_site\<id>\logs）；
     # user-session → PKG logs\<svc>.out.log
     $outLog = $null; $errLog = $null
 
     # 宝塔 Python 项目日志（wrapper service.exe 输出，2026-11-25 实证路径）
-    $btLogDir = Join-Path 'C:\BtSoft\python_site' "$Svc\logs"
+    $btLogDir = Join-Path (Join-Path (Get-BtSoftRoot) 'python_site') "$Svc\logs"
     if (Test-Path $btLogDir) {
         $outLog = Join-Path $btLogDir 'service.log'
         $errLog = Join-Path $btLogDir 'error.log'
@@ -820,7 +1002,7 @@ function channel_logs {
         }
     }
     if (-not $outLog) {
-        W-Err "未找到 $Svc 的日志（C:\BtSoft\python_site\$Svc\logs 或 PKG logs\<svc>.out.log）"
+        W-Err "未找到 $Svc 的日志（$(Join-Path (Join-Path (Get-BtSoftRoot) 'python_site') "$Svc\logs") 或 PKG logs\<svc>.out.log）"
         return $false
     }
     switch ($Mode) {
@@ -878,26 +1060,30 @@ function Enter-DeployLock {
         New-Item -ItemType Directory -Path $script:ProjectBase -Force | Out-Null
     }
     $lockPath = Join-Path $script:ProjectBase 'deploy.win.lock'
-    for ($i = 0; $i -lt 2; $i++) {
+    $deadline = (Get-Date).AddMinutes(20)
+    $attempt = 0
+    while ((Get-Date) -lt $deadline) {
+        $attempt++
         try {
             $script:LockStream = [System.IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
             return $true
         } catch {
-            # ★2026-12-08 防呆：区分"真并发"与"残留锁"——持有者进程仍存活=真并发等待；
-            #   无任何 deploy-win-baota 进程存活=上次部署崩溃留下的残留锁，自动清理重试
-            $holders = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-                Where-Object { $_.CommandLine -like '*deploy-win-baota*' -and $_.ProcessId -ne $PID }
-            if (-not $holders) {
-                W-Warn "部署锁被占用但无部署进程存活 → 判定残留锁，自动清理后重试 ($($i+1)/2)"
+            # 新鲜锁一律等待；只有锁龄 >20 分钟且确无其他部署进程时才按残留清理。
+            $holders = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -like '*deploy-win-baota.ps1*' -and $_.ProcessId -ne $PID })
+            $lockAgeMin = if (Test-Path $lockPath) { ((Get-Date) - (Get-Item $lockPath).LastWriteTime).TotalMinutes } else { 0 }
+            if ($holders.Count -eq 0 -and $lockAgeMin -gt 20) {
+                W-Warn ("部署锁无持有者且已残留 {0:N0} 分钟 → 清理后重试" -f $lockAgeMin)
                 Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
                 Start-Sleep -Seconds 2
             } else {
-                W-Warn "部署锁被占用（部署进行中 PID=$($holders.ProcessId -join ',')），30s 后重试 ($($i+1)/2)..."
-                Start-Sleep -Seconds 30
+                $holderText = if ($holders.Count) { $holders.ProcessId -join ',' } else { 'none' }
+                W-Warn "部署锁等待中（PID=$holderText, age=$([int]$lockAgeMin)m, attempt=$attempt），15s 后重试..."
+                Start-Sleep -Seconds 15
             }
         }
     }
-    W-Err "部署锁获取失败: $lockPath（持有者进程仍在运行，等它结束或手工处理）"
+    W-Err "部署锁获取失败: $lockPath（等待超过 20 分钟；确认无部署后可手工删除）"
     return $false
 }
 function Exit-DeployLock {
@@ -912,14 +1098,32 @@ function Exit-DeployLock {
 # ══════════════════════════════════════════════════════════════════
 
 function Invoke-HealthCheck {
-    param([string]$HealthUrl, [int]$Timeout = 5)
+    param([string]$HealthUrl, [int]$Timeout = 5, [int]$Attempts = 3, [int]$DelaySec = 3)
     if (-not $HealthUrl) { return $true }
-    for ($i = 1; $i -le 3; $i++) {
-        $code = & curl.exe -sf --max-time $Timeout -o NUL -w "%{http_code}" $HealthUrl 2>$null
-        if ($code -and $code -match '^2|^3') { W-OK "健康检查通过 ($i/3): $HealthUrl → $code"; return $true }
+    for ($i = 1; $i -le $Attempts; $i++) {
+        # 不用 curl.exe：SSH/SYSTEM 会话中可能等待 stdin/网络而不返回。
+        # HttpWebRequest.Timeout 覆盖连接与响应等待，失败必须有明确结果。
+        $code = $null
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($HealthUrl)
+            $req.Method = 'GET'
+            $req.Timeout = [int]($Timeout * 1000)
+            $req.ReadWriteTimeout = [int]($Timeout * 1000)
+            $req.Proxy = $null
+            $req.UseDefaultCredentials = $false
+            $resp = $req.GetResponse()
+            $code = [int]$resp.StatusCode
+            $resp.Close()
+        } catch [System.Net.WebException] {
+            if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+        } catch { }
+        if ($code -and $code -ge 200 -and $code -lt 400) {
+            W-OK "健康检查通过 ($i/$Attempts): $HealthUrl → $code"
+            return $true
+        }
         $codeShow = if ($code) { $code } else { '无响应' }
-        W-Warn "健康检查失败 ($i/3): $HealthUrl → $codeShow"
-        Start-Sleep -Seconds 3
+        W-Warn "健康检查失败 ($i/$Attempts): $HealthUrl → $codeShow"
+        if ($i -lt $Attempts) { Start-Sleep -Seconds $DelaySec }
     }
     return $false
 }
@@ -1016,6 +1220,17 @@ function Invoke-PythonDeploy {
     if (-not $artifact) { return $false }
     W-OK "包: $($artifact.Name) ($('{0:N1} MB' -f ($artifact.Length / 1MB)))"
 
+    # 迁移依赖包内 .env；首次部署必须能从工具箱 configs/<id>.env.example 渲染。
+    # 提前 fail-loud，避免装完依赖后才在 alembic 处因缺 POSTGRES_PASSWORD 失败。
+    $envPath = Join-Path $paths.PkgDir '.env'
+    $envTemplate = Join-Path (Join-Path $DeployRoot 'configs') "$Id.env.example"
+    $migCmdEarly = [string]$comp.process.migrate
+    if ($migCmdEarly -and -not (Test-Path $envPath) -and -not (Test-Path $envTemplate)) {
+        W-Err "首次部署缺少 .env 模板: $envTemplate"
+        W-Info "请先同步 deploy/assets/$Id.env.example 到远端 configs\\，或人工放置 $envPath"
+        return $false
+    }
+
     # ── 2. 目录准备 ──
     foreach ($d in @($paths.DeployDir, (Join-Path $script:ProjectBase 'backup'))) {
         if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
@@ -1087,9 +1302,17 @@ function Invoke-PythonDeploy {
     W-OK "代码就位"
 
     # ── 6. .env 渲染（模板存在且 PKG_DIR\.env 不存在时；已存在不覆盖）──
-    $wasFresh = -not (Test-Path (Join-Path $paths.PkgDir '.env'))
+    $apiEnvPath = Join-Path $paths.PkgDir '.env'
+    $wasFresh = -not (Test-Path $apiEnvPath)
+    $fernetKey = $null
+    if ($Id -eq 'financial-api') { $fernetKey = Ensure-ApiMt5FernetKey $apiEnvPath }
+    $publicScheme = if ($script:Cfg['PUBLIC_SCHEME']) { $script:Cfg['PUBLIC_SCHEME'] } else { 'https' }
+    if ($publicScheme -notin @('http', 'https')) { W-Err "PUBLIC_SCHEME 只能是 http/https，当前=$publicScheme"; return $false }
+    $publicDomain = if ($script:Cfg['DOMAIN']) { "${publicScheme}://$($script:Cfg['DOMAIN'])" } else { '' }
+    $publicWww = if ($script:Cfg['WWW_DOMAIN']) { "${publicScheme}://$($script:Cfg['WWW_DOMAIN'])" } else { '' }
+    $publicIp = if ($script:Cfg['SERVER_IP'] -and $script:Cfg['SERVER_IP'] -ne '127.0.0.1') { "http://$($script:Cfg['SERVER_IP'])" } else { '' }
     $envTemplate = Join-Path (Join-Path $DeployRoot 'configs') "$Id.env.example"
-    if ((Test-Path $envTemplate) -and -not (Test-Path (Join-Path $paths.PkgDir '.env'))) {
+    if ((Test-Path $envTemplate) -and -not (Test-Path $apiEnvPath)) {
         W-Step "渲染 .env（模板: configs\$Id.env.example）"
         $content = Read-TextFile $envTemplate
         $repl = @{
@@ -1103,10 +1326,22 @@ function Invoke-PythonDeploy {
             '__WEB_PATH__' = $comp.webPath
             '__SEED_ADMIN_PASSWORD__' = $script:Cfg['SEED_ADMIN_PASSWORD']
             '__SEED_DEMO_PASSWORD__' = $script:Cfg['SEED_DEMO_PASSWORD']
+            '__EA_MT5_PASSWORD_FERNET_KEY__' = [string]$fernetKey
+            '__PUBLIC_ORIGIN_DOMAIN__' = $publicDomain
+            '__PUBLIC_ORIGIN_WWW__' = $publicWww
         }
         foreach ($k in $repl.Keys) { $content = $content.Replace($k, [string]$repl[$k]) }
-        Write-TextFile -Path (Join-Path $paths.PkgDir '.env') -Value $content
+        Write-TextFile -Path $apiEnvPath -Value $content
         W-OK ".env 已生成（已存在的 .env 永不覆盖）"
+    }
+    if ($Id -eq 'financial-api') {
+        if (-not $fernetKey) { return $false }
+        $addedEnv = @(Set-EnvMissingKeys -Path $apiEnvPath -Values @{ EA_MT5_PASSWORD_FERNET_KEY = $fernetKey })
+        if ($addedEnv.Count) { W-OK "已补齐 API .env 缺失键: $($addedEnv -join ',')" }
+        $corsOrigins = @($publicDomain, $publicWww, $publicIp) | Where-Object { $_ }
+        if ($corsOrigins.Count -and (Add-EnvListValues -Path $apiEnvPath -Key 'CORS_ORIGINS' -Values $corsOrigins)) {
+            W-OK 'CORS_ORIGINS 已追加当前正式域名/IP（保留已有来源）'
+        }
     }
 
     # ── 7. venv + pip（MetaTrader5 等 Windows-only 包在此正常安装）──
@@ -1137,6 +1372,24 @@ function Invoke-PythonDeploy {
         $ErrorActionPreference = $prev
         if ($LASTEXITCODE -ne 0) { W-Err "pip install . 失败"; return $false }
         W-OK "依赖安装完成（pyproject）"
+    }
+
+    # ── 7.5 MT5 部署形态（必须在 config.ini 还原/包解压之后执行）──
+    if ($Id -eq 'mt5-bridge') {
+        $mt5Mode = if ($script:Cfg['MT5_DEPLOY_MODE']) { $script:Cfg['MT5_DEPLOY_MODE'] } else { 'server-db' }
+        if ($mt5Mode -eq 'server-db') {
+            $configureMt5 = Join-Path $ScriptsDir 'ops\configure-mt5-server-db.ps1'
+            if (-not (Test-Path $configureMt5)) { W-Err "缺少 MT5 DB 模式收敛脚本: $configureMt5"; return $false }
+            W-Step 'MT5 模式：纯 Windows 服务器 DB 直写（账号入库，uploader 关闭）'
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $configureMt5 `
+                -EnvFile $script:EnvPath -PackageDir $paths.PkgDir
+            if ($LASTEXITCODE -ne 0) { W-Err "MT5 DB 模式收敛失败 exit=$LASTEXITCODE"; return $false }
+        } elseif ($mt5Mode -eq 'local-http') {
+            W-Info 'MT5 模式：客户本地 HTTP 采集器（accounts_from_db=false + uploader.enabled=true）；跳过服务器 DB 收敛'
+        } else {
+            W-Err "MT5_DEPLOY_MODE 无效：$mt5Mode（只允许 server-db / local-http）"
+            return $false
+        }
     }
 
     # ── 8. 迁移 + seed ──
@@ -1190,11 +1443,11 @@ function Invoke-PythonDeploy {
     if (-not (channel_python_install -Id $Id -PkgDir $paths.PkgDir)) { return $false }
     if (-not (channel_python_restart -Id $Id)) { return $false }
 
-    # ── 10. 健康门（3 次重试；失败自动回滚最近备份（D3）；-NoRestart 时跳过）──
+    # ── 10. 健康门（12 次 ×5s + 单次 5s 超时；失败自动回滚最近备份（D3））──
     $healthUrl = [string]$comp.healthUrl
     if ($NoRestart) {
         W-Warn "-NoRestart：服务未启动，跳过健康门"
-    } elseif (-not (Invoke-HealthCheck -HealthUrl $healthUrl)) {
+    } elseif (-not (Invoke-HealthCheck -HealthUrl $healthUrl -Attempts 12 -DelaySec 5)) {
         $bakRoot = Join-Path (Join-Path $script:ProjectBase 'backup') $Id
         $hasBak = (Get-ChildItem $bakRoot -Directory -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0
         if ($hasBak) {
@@ -1366,7 +1619,10 @@ if ($RestartOnly) {
         if (channel_python_restart -Id $c.id) { $succeeded += $c.id } else { $failed += $c.id }
         $hurl = [string]$c.healthUrl
         if ($succeeded -contains $c.id -and $hurl) {
-            Invoke-HealthCheck -HealthUrl $hurl | Out-Null
+            if (-not (Invoke-HealthCheck -HealthUrl $hurl -Attempts 12 -DelaySec 5)) {
+                $succeeded = @($succeeded | Where-Object { $_ -ne $c.id })
+                $failed += $c.id
+            }
         }
     }
     W-Banner "重启结果"

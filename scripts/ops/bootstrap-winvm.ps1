@@ -29,7 +29,7 @@
 param(
     [ValidateSet('Plan', 'Apply')]
     [string]$Mode = 'Plan',
-    [string]$EnvFile = 'C:\deploy\deploy.env.server-baota-win',
+    [string]$EnvFile = '',
     [switch]$SkipPG,
     # PG 版本：默认取 env PG_VERSION（2019 面板原生 15.1）
     [string]$PGVersion = '',
@@ -47,6 +47,10 @@ if ($args.Count -gt 0) {
 
 $ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+. (Join-Path (Split-Path $PSScriptRoot -Parent) '_ps-common.ps1')
+$scriptsRoot = Split-Path $PSScriptRoot -Parent
+$deployRoot = Split-Path $scriptsRoot -Parent
+if (-not $EnvFile) { $EnvFile = Join-Path $deployRoot 'deploy.env.server-baota-win' }
 $script:ManualTodos = @()   # 人工待办（面板 UI 依赖）
 $script:AutoTodos = @()     # Apply 将执行的项
 $script:Fail = @()
@@ -83,7 +87,6 @@ $PgPanelWhitelist = @{ '2019' = '15.1'; '2016' = '15.1'; '2012' = '11.9'; '2022'
 if (-not $PGVersion) { $PGVersion = if ($Cfg['PG_VERSION']) { $Cfg['PG_VERSION'] } else { '15.1' } }
 $pgMajor = $PGVersion.Split('.')[0]
 $pgSvcName = if ($Cfg['PG_SERVICE_NAME']) { $Cfg['PG_SERVICE_NAME'] } else { "postgresql-x64-$pgMajor" }
-$pgBin = if ($Cfg['PG_ROOT']) { ($Cfg['PG_ROOT'] -replace '/', '\') } else { "C:\BtSoft\pgsql\$pgMajor" }
 Write-Host "═══ bootstrap-winvm · Mode=$Mode ═══" -ForegroundColor Cyan
 Write-Host "env: $EnvFile"
 Write-Host "PROJECT_BASE = $ProjectBase"
@@ -93,9 +96,12 @@ function Get-Md5Hex([string]$Text) {
     $md5 = [System.Security.Cryptography.MD5CryptoServiceProvider]::new()
     ([BitConverter]::ToString($md5.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))) -replace '-', '').ToLower()
 }
-$apiJson = 'C:\BtSoft\panel\config\api.json'
+# 面板可装任意盘/目录：env BT_SOFT_ROOT → nginx conf/btPanel 服务 → 固定磁盘探测。
+$btRoot = Resolve-BtSoftRoot -ConfiguredRoot $Cfg['BT_SOFT_ROOT'] -NginxConf $confRoot
+$pgBin = if ($Cfg['PG_ROOT']) { ($Cfg['PG_ROOT'] -replace '/', '\') } else { Join-Path $btRoot "pgsql\$pgMajor" }
+$apiJson = Join-Path $btRoot 'panel\config\api.json'
 $PanelToken = $Cfg['BT_API_TOKEN']
-$PanelBase = 'http://127.0.0.1:8888'
+$PanelBase = if ($Cfg['BT_PANEL_URL']) { $Cfg['BT_PANEL_URL'].TrimEnd('/') } else { 'http://127.0.0.1:8888' }
 $panelReachable = $false
 if (Test-Path $apiJson) {
     try {
@@ -113,7 +119,7 @@ if (Test-Path $apiJson) {
         $panelReachable = $true
     } catch { Write-Host "  [!] api.json 解析失败: $($_.Exception.Message)" -ForegroundColor Yellow }
 } else {
-    $script:ManualTodos += '宝塔面板未安装或未初始化（C:\BtSoft\panel\config\api.json 不存在）——面板 UI 安装宝塔'
+    $script:ManualTodos += "宝塔面板未安装或未初始化（$apiJson 不存在）——面板 UI 安装宝塔"
 }
 
 function Invoke-Bt([string]$Path, [hashtable]$Params) {
@@ -150,8 +156,25 @@ function Invoke-Bt([string]$Path, [hashtable]$Params) {
     }
 }
 function Test-BtRoute([string]$Path) {
-    try { Invoke-Bt $Path @{ __probe__ = '1' } | Out-Null; return $true }
-    catch { $r = $_.Exception.Response; if ($r) { return ([int]$r.StatusCode -ne 404) }; return $false }
+    # Invoke-Bt 将 HTTP 错误转成 @{http;body}，不能把任意错误都当成路由存在。
+    $r = Invoke-Bt $Path @{ __probe__ = '1' }
+    if ($r -is [string]) { return $true }
+    if ($r.http -eq 0 -or $r.http -eq 404) { return $false }
+    if ($r.body -match 'Invalid action|not found|不存在|无效') { return $false }
+    return $true
+}
+function Resolve-SiteId([string]$Name) {
+    # 优先 env 已知 id，失效则扫描 get_site_info（modern-go 无可用列表路由）。
+    $known = $Cfg['BT_SITE_ID']
+    if ($known) {
+        $info = Invoke-Bt 'site/get_site_info' @{ siteid = $known }
+        if ($info -is [string] -and $info -match ('"name"\s*:\s*"' + [regex]::Escape($Name) + '"')) { return $known }
+    }
+    for ($i = 1; $i -le 60; $i++) {
+        $info = Invoke-Bt 'site/get_site_info' @{ siteid = "$i" }
+        if ($info -is [string] -and $info -match ('"name"\s*:\s*"' + [regex]::Escape($Name) + '"')) { return [string]$i }
+    }
+    return $null
 }
 
 # ── 1. OS / 面板版本感知 + 适配器解析 ──
@@ -168,11 +191,20 @@ $PgPanelVer = if ($PgPanelWhitelist.ContainsKey($osVer)) { $PgPanelWhitelist[$os
 Write-Host "  面板 PG 上限: $PgPanelVer（OS 白名单），目标版本 $PGVersion" -ForegroundColor DarkCyan
 # ★版本硬门槛（2026-12-08 拍板：版本不对 → 提示换环境，不做现场绕行/补丁）
 #   应用 schema 需 PG15+（UNIQUE NULLS DISTINCT）；面板白名单不满足 = 该 OS 不部署
+#   ★2026-12-15 放宽：显式 -SkipPG 时门槛降级为警告——允许面板外自装 PG（如 EDB
+#   手工安装），前提 env PG_SERVICE_NAME 指向已运行的真实 PG 服务；面板白名单
+#   只约束「面板原生安装」路径，不约束用户自担责任的旁路 PG。
 if ($PgPanelVer -notmatch '^15') {
-    Write-Host "[ERR] Windows Server $osVer 的面板 PG 白名单最高 $PgPanelVer，无法满足应用要求的 PG15+。" -ForegroundColor Red
-    Write-Host '      唯一在证可面板原生安装 PG15.1 的版本 = Windows Server 2019（2016 理论可行未验证）。' -ForegroundColor Red
-    Write-Host '      请重装 Windows Server 2019 后再跑本脚本 —— 不要在此 OS 上尝试任何 PG 绕行方案。' -ForegroundColor Red
-    exit 2
+    if ($SkipPG) {
+        Write-Host "  [!] Windows Server $osVer 的面板 PG 白名单最高 $PgPanelVer —— 已按 -SkipPG 跳过面板 PG 路径，" -ForegroundColor Yellow
+        Write-Host '      PG 由目标机自行提供（env PG_SERVICE_NAME 必须指向运行中的真实服务，迁移/写库必经此服务）。' -ForegroundColor Yellow
+    } else {
+        Write-Host "[ERR] Windows Server $osVer 的面板 PG 白名单最高 $PgPanelVer，无法满足应用要求的 PG15+。" -ForegroundColor Red
+        Write-Host '      唯一在证可面板原生安装 PG15.1 的版本 = Windows Server 2019（2016 理论可行未验证）。' -ForegroundColor Red
+        Write-Host '      请重装 Windows Server 2019 后再跑本脚本 —— 不要在此 OS 上尝试任何 PG 绕行方案。' -ForegroundColor Red
+        Write-Host '      （或明确接受面板外自装 PG：加 -SkipPG）' -ForegroundColor Red
+        exit 2
+    }
 }
 if (-not $knownOs) { Write-Host '  [!] OS 不在已验证矩阵（2019/2022/2025），风险自担' -ForegroundColor Yellow }
 
@@ -206,7 +238,7 @@ foreach ($svc in 'nginx', 'redis') {
     if (Get-Service $svc -ErrorAction SilentlyContinue) { W-Ok "软件商店组件 $svc 运行中" }
     else { W-Manual "软件商店安装并启动 $svc" }
 }
-if (Test-Path 'C:\BtSoft\panel\plugin\pgsql_manager') { W-Ok 'PostgreSQL管理器插件已装' }
+if (Test-Path "$btRoot\panel\plugin\pgsql_manager") { W-Ok 'PostgreSQL管理器插件已装' }
 else { W-Manual '软件商店安装「PostgreSQL管理器」插件' }
 # ③ 系统 CPython 3.11+
 if ($WinPython -and (Test-Path $WinPython)) {
@@ -223,20 +255,94 @@ else { W-Manual '面板设置 → API 接口 → 开启（密钥自动从 config
 Write-Host ''
 Write-Host '── 3. 自动项盘点（-Apply 执行，幂等）──' -ForegroundColor Cyan
 $siteId = $Cfg['BT_SITE_ID']
-$siteRoot = "$ProjectBase\financial\financial-web\dist"
+$siteName = if ($Cfg['BT_WEB_SITE_NAME']) { $Cfg['BT_WEB_SITE_NAME'] } else { 'fin.local' }
+$adminSiteName = if ($Cfg['BT_ADMIN_SITE_NAME']) { $Cfg['BT_ADMIN_SITE_NAME'] } else { 'financial-admin.local' }
+$domain = $Cfg['DOMAIN']
+$siteRoot = Join-Path $ProjectBase 'financial\financial-web\dist'
+$adminRoot = Join-Path $ProjectBase 'financial\financial-admin\dist'
 $siteReady = $false
 if ($panelReachable -and $siteId) {
     $info = Invoke-Bt 'site/get_site_info' @{ siteid = $siteId }
-    if ($info -is [string] -and $info -match '"name"') { $siteReady = $true; W-Ok "站点 #$siteId 已存在" }
+    if ($info -is [string] -and $info -match '"name"\s*:') { $siteReady = $true; W-Ok "站点 #$siteId 已存在" }
 }
-if (-not $siteReady) { $script:AutoTodos += "创建站点 fin.local（root=$siteRoot；经适配器 $($adapter.SiteAdd)）" }
-foreach ($f in "$confRoot\proxy\fin.local\api.conf", "$confRoot\rewrite\fin.local\admin.conf") {
+if ($panelReachable -and -not $siteReady) {
+    # env 未回填/ID 失效时按名称扫描，避免把已存在站点误列为“待创建”。
+    for ($i = 1; $i -le 60 -and -not $siteReady; $i++) {
+        $info = Invoke-Bt 'site/get_site_info' @{ siteid = "$i" }
+        if ($info -is [string] -and $info -match ('"name"\s*:\s*"' + [regex]::Escape($siteName) + '"')) {
+            $siteId = "$i"; $Cfg['BT_SITE_ID'] = "$i"; $siteReady = $true
+            W-Ok "站点 $siteName 已按名称解析到 #$i"
+        }
+    }
+}
+if (-not $siteReady) { $script:AutoTodos += "创建 C 端站点 $siteName（root=$siteRoot；经适配器 $($adapter.SiteAdd)）" }
+$adminSiteId = $null
+if ($panelReachable) { $adminSiteId = Resolve-SiteId $adminSiteName }
+if ($adminSiteId) { W-Ok "admin 独立静态项目已登记：$adminSiteName #$adminSiteId" }
+else { $script:AutoTodos += "创建 admin 独立静态项目 $adminSiteName（root=$adminRoot；正式入口仍为 /admin/）" }
+foreach ($f in "$confRoot\proxy\$siteName\api.conf", "$confRoot\rewrite\$siteName\admin.conf", "$confRoot\rewrite\$siteName\spa.conf") {
     if (Test-Path $f) { W-Ok "nginx 槽位已就位: $f" }
     else { $script:AutoTodos += "生成 nginx 槽位 $f + 重启 nginx" }
+}
+if ($domain) { W-Ok "正式域名: $domain（DNS 未解析前不申请 SSL；保留 IP/fin.local 过渡）" }
+# Plan 不能只看“站点存在”：域名登记与静态 handler 漂移也要列入 Apply。
+$siteDbPlan = Join-Path $btRoot 'panel\data\db\site.db'
+$registryPlan = Join-Path $PSScriptRoot 'bt_site_registry.py'
+$registryPythonPlan = if ($WinPython -and (Test-Path $WinPython)) { $WinPython } else { 'python' }
+if ($domain -and (Test-Path $siteDbPlan)) {
+    & $registryPythonPlan $registryPlan --db $siteDbPlan --site $siteName --domain $domain --check 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { W-Ok "面板域名登记已存在: $domain" }
+    else { $script:AutoTodos += "在面板 site.db 登记正式域名 $domain（先备份；不改 Python project_config）" }
+}
+# 两个前端均为纯静态 HTML 项目；后端 financial-api 保持 Python。
+# 已用面板 datalist/get_data_list?search_type=html 验证：分类正确时两站均在 HTML 列表。
+foreach ($staticSite in @($siteName, $adminSiteName)) {
+    if (Test-Path $siteDbPlan) {
+        & $registryPythonPlan $registryPlan --db $siteDbPlan --site $staticSite --project-type html --check 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { W-Ok "前端项目分类已就位: $staticSite → HTML" }
+        else { $script:AutoTodos += "将前端站点 $staticSite 校正为 HTML（保留站点 ID/目录/域名/Nginx；后端 API 不参与）" }
+    }
+}
+foreach ($staticSite in @($siteName, $adminSiteName, 'financial-api')) {
+    $vhostPlan = Join-Path $confRoot "vhost\$staticSite.conf"
+    if (Test-Path $vhostPlan) {
+        $vhostRaw = Get-Content $vhostPlan -Raw -Encoding UTF8
+        if ($vhostRaw -match '(?m)^\s*include\s+php/00\.conf\s*;') {
+            $script:AutoTodos += "移除 $staticSite 静态站点的 PHP handler"
+        }
+        if ($staticSite -eq $siteName -and $domain -and $vhostRaw -notmatch ('(?m)^\s*server_name\s+[^;]*' + [regex]::Escape($domain))) {
+            $script:AutoTodos += "将 $domain 写入 $staticSite 的 Nginx server_name（保留过渡域名）"
+        }
+        if ($staticSite -eq $siteName -and $Cfg['SERVER_IP'] -and $vhostRaw -notmatch ('(?m)^\s*server_name\s+[^;]*' + [regex]::Escape($Cfg['SERVER_IP']))) {
+            $script:AutoTodos += "将公网 IP $($Cfg['SERVER_IP']) 写回 C 端 server_name（避免命中默认欢迎站）"
+        }
+    }
 }
 $svcName = 'python_site_financial-api'
 if (Get-Service $svcName -ErrorAction SilentlyContinue) { W-Ok "Python 项目已注册（服务 $svcName）" }
 else { $script:AutoTodos += "注册 Python 项目 financial-api（面板承载壳 + 裸 venv 占位命令）" }
+# 面板展示的 python_name 与实际 venv 基座分离；只对齐元数据，不改启动命令。
+$script:TargetPythonName = $null
+if ($panelReachable -and (Test-Path $siteDbPlan)) {
+    try {
+        $pythonListRaw = Invoke-Bt 'python/get_python_list' @{}
+        $wantedVersion = if ($WinPython -match 'Python3(\d+)') { "3.$($Matches[1])" } else { '' }
+        if ($wantedVersion -and $pythonListRaw -is [string]) {
+            # PS5.1 对 JSON 数组的展开与 PS7 不同；只从原始响应提取 name，避免嵌套数组。
+            $pyMatch = [regex]::Match(
+                $pythonListRaw,
+                '"name"\s*:\s*"(python_python' + [regex]::Escape($wantedVersion) + '\.\d+)"'
+            )
+            if ($pyMatch.Success) { $script:TargetPythonName = $pyMatch.Groups[1].Value }
+        }
+        if ($script:TargetPythonName) {
+            $registryPlan = Join-Path $PSScriptRoot 'bt_site_registry.py'
+            & $registryPythonPlan $registryPlan --db $siteDbPlan --site 'financial-api' --python-name $script:TargetPythonName --check 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { W-Ok "面板 Python 元数据已对齐: $($script:TargetPythonName)" }
+            else { $script:AutoTodos += "对齐 financial-api 面板 python_name=$($script:TargetPythonName)（保留启动命令和 project_config 其他字段）" }
+        }
+    } catch { W-Info "Python 元数据盘点跳过: $($_.Exception.Message)" }
+}
 $pgSvc = Get-Service $pgSvcName -ErrorAction SilentlyContinue
 $pgReady = $false
 if ($pgSvc -and $pgSvc.Status -eq 'Running' -and (Test-Path "$pgBin\bin\psql.exe")) {
@@ -284,19 +390,6 @@ if (-not $adapter) { Write-Host '[ERR] 面板适配器不可用，无法执行 A
 
 Write-Host ''
 Write-Host '── Apply：站点 ──' -ForegroundColor Cyan
-# 按名解析站点 id：优先 env 已知 id，失效则扫描 get_site_info（新面板无可用列表路由）
-function Resolve-SiteId([string]$Name) {
-    $known = $Cfg['BT_SITE_ID']
-    if ($known) {
-        $info = Invoke-Bt 'site/get_site_info' @{ siteid = $known }
-        if ($info -is [string] -and $info -match ('"name"\s*:\s*"' + [regex]::Escape($Name) + '"')) { return $known }
-    }
-    for ($i = 1; $i -le 60; $i++) {
-        $info = Invoke-Bt 'site/get_site_info' @{ siteid = "$i" }
-        if ($info -is [string] -and $info -match ('"name"\s*:\s*"' + [regex]::Escape($Name) + '"')) { return [string]$i }
-    }
-    return $null
-}
 function Set-EnvKey([string]$Key, [string]$Value) {
     # ★UTF8 读写：env 含中文注释，ASCII 写会毁掉全部中文（2026-12-08 实证）
     [IO.File]::WriteAllText($EnvFile,
@@ -305,15 +398,17 @@ function Set-EnvKey([string]$Key, [string]$Value) {
 }
 if (-not $siteReady) {
     if ($adapter.SiteAdd -eq 'site/add_site') {
-        # ★不带 version：新面板先建记录后验 PHP 版本，version='00' 会 500（记录其实已建）——
-        #   实证 2026-12-08：不带 version 一次过；「域名已存在」= 之前半成功，视为已就位
-        $r = Invoke-Bt 'site/add_site' @{ title = 'fin.local'; domains = '["fin.local"]'; port = '80'; path = $siteRoot; type_id = '0'; ps = 'financial-web' }
+        # ★不带 version：新面板可能先建记录后验 PHP 版本并返回 500（记录其实已建），
+        #   因此无论响应如何都必须 Resolve-SiteId 回查；「域名已存在」= 半成功，接管。
+        $webDomains = @($siteName)
+        if ($domain -and $domain -ne $siteName) { $webDomains += $domain }
+        $r = Invoke-Bt 'site/add_site' @{ title = $siteName; domains = ($webDomains | ConvertTo-Json -Compress); port = '80'; path = $siteRoot; type_id = '0'; ps = 'financial-web' }
     } else {
-        $r = Invoke-Bt 'site/AddSite' @{ webname = '{"domain":"fin.local:80","domainlist":[]}'; path = $siteRoot; type_id = '0'; version = '00' }
+        $r = Invoke-Bt 'site/AddSite' @{ webname = ('{"domain":"' + $siteName + ':80","domainlist":[]}'); path = $siteRoot; type_id = '0'; version = '00' }
     }
     # ★2026-12-08：新面板先建记录后验 PHP 版本，可能返回 500「不支持的 PHP 版本: 」
     #   但站点记录和 vhost 已落盘——API 响应失败时必须回查站点，不能盲目 exit 1。
-    $resolved = Resolve-SiteId 'fin.local'
+    $resolved = Resolve-SiteId $siteName
     if (($r -is [string] -and ($r -match '"status":true' -or $r -match '域名已存在')) -or $resolved) {
         if ($resolved) {
             Set-EnvKey 'BT_SITE_ID' $resolved
@@ -328,8 +423,42 @@ if (-not $siteReady) {
     }
 }
 
+# admin 独立条目仅用于面板内区分项目；前端 base=/admin/，正式 URL 仍是主站 /admin/。
+if (-not $adminSiteId) {
+    if ($adapter.SiteAdd -eq 'site/add_site') {
+        $r = Invoke-Bt 'site/add_site' @{ title = $adminSiteName; domains = "[`"$adminSiteName`"]"; port = '80'; path = $adminRoot; type_id = '0'; ps = 'financial-admin' }
+    } else {
+        $r = Invoke-Bt 'site/AddSite' @{ webname = ('{"domain":"' + $adminSiteName + ':80","domainlist":[]}'); path = $adminRoot; type_id = '0'; version = '00' }
+    }
+    $adminSiteId = Resolve-SiteId $adminSiteName
+    if (-not $adminSiteId) { Write-Host "[ERR] admin 站点创建失败且回查不到: $($r | ConvertTo-Json -Compress)" -ForegroundColor Red; exit 1 }
+    Write-Host "  [OK] admin 独立静态项目已创建（id=$adminSiteId）" -ForegroundColor Green
+}
+
+Write-Host '── Apply：面板站点登记（域名/备注）──' -ForegroundColor Cyan
+$registryPy = Join-Path $PSScriptRoot 'bt_site_registry.py'
+$siteDb = Join-Path $btRoot 'panel\data\db\site.db'
+$registryPython = if ($WinPython -and (Test-Path $WinPython)) { $WinPython } else { 'python' }
+$webRegistryDomains = @($domain)
+if ($Cfg['SERVER_IP'] -and $Cfg['SERVER_IP'] -ne '127.0.0.1') { $webRegistryDomains += $Cfg['SERVER_IP'] }
+foreach ($entry in @(
+    @{ name = $siteName; domains = $webRegistryDomains; ps = 'financial-web' },
+    @{ name = $adminSiteName; domains = @(); ps = 'financial-admin' }
+)) {
+    $regArgs = @($registryPy, '--db', $siteDb, '--site', $entry.name, '--ps', $entry.ps, '--project-type', 'html', '--backup')
+    if ($entry.name -eq $siteName) { $regArgs += @('--migrate-from-site', 'default.com') }
+    foreach ($entryDomain in @($entry.domains | Where-Object { $_ })) { $regArgs += @('--domain', $entryDomain) }
+    & $registryPython @regArgs
+    if ($LASTEXITCODE -ne 0) { Write-Host "[ERR] 面板站点登记失败：$($entry.name)" -ForegroundColor Red; exit 1 }
+}
+
 Write-Host '── Apply：nginx 槽位 ──' -ForegroundColor Cyan
-foreach ($d in "$confRoot\proxy\fin.local", "$confRoot\rewrite\fin.local") {
+# 每次 Apply 写相同内容虽幂等，但会无谓重启 Nginx；仅在有站点/槽位/域名漂移时执行。
+$nginxTodo = @($script:AutoTodos | Where-Object { $_ -match 'nginx|server_name|PHP handler|公网 IP' }).Count -gt 0
+if (-not $nginxTodo) {
+    Write-Host '  [OK] Nginx 槽位与域名无漂移，跳过重载' -ForegroundColor Green
+} else {
+foreach ($d in "$confRoot\proxy\$siteName", "$confRoot\rewrite\$siteName") {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
 $apiConf = @'
@@ -347,19 +476,81 @@ location /api/
     proxy_send_timeout 300s;
 }
 '@
+$spaConf = @'
+# financial-web Vue history 路由：/ea-dashboard、/resources 等必须回退 index.html。
+# /api/ 与 /admin/ 分别由 proxy/、rewrite/ 中更具体的前缀 location 处理。
+location / {
+    try_files $uri $uri/ /index.html;
+}
+'@
+Set-Content "$confRoot\rewrite\$siteName\spa.conf" -Value ($spaConf -replace '`n', "`r`n") -Encoding ASCII
 $adminConf = @'
 location /admin/
 {
-    alias C:/wwwroot/project/financial/financial-admin/dist/;
+    alias __ADMIN_ROOT__/;
     index index.html;
     try_files $uri $uri/ /admin/index.html;
 }
 '@
-Set-Content "$confRoot\proxy\fin.local\api.conf" -Value ($apiConf -replace '`n', "`r`n") -Encoding ASCII
-Set-Content "$confRoot\rewrite\fin.local\admin.conf" -Value ($adminConf -replace '`n', "`r`n") -Encoding ASCII
-$t = & 'C:\BtSoft\nginx\nginx.exe' -p 'C:\BtSoft\nginx\' -t 2>&1
+$adminRootNg = $adminRoot -replace '\\', '/'
+$adminConf = $adminConf.Replace('__ADMIN_ROOT__', $adminRootNg)
+Set-Content "$confRoot\proxy\$siteName\api.conf" -Value ($apiConf -replace '`n', "`r`n") -Encoding ASCII
+Set-Content "$confRoot\rewrite\$siteName\admin.conf" -Value ($adminConf -replace '`n', "`r`n") -Encoding ASCII
+
+# 纯静态站点不加载 PHP handler（面板 phpVersion=00 仍会 include php/00.conf）。
+function Disable-StaticPhpInclude([string]$VhostPath) {
+    if (-not (Test-Path $VhostPath)) { return }
+    $raw = Get-Content $VhostPath -Raw -Encoding UTF8
+    $updated = [regex]::Replace($raw, '(?m)^(\s*)include\s+php/00\.conf\s*;\s*$', '$1# PHP disabled for static SPA: include php/00.conf;')
+    if ($updated -ne $raw) {
+        Copy-Item $VhostPath ($VhostPath + '.bak-static-' + (Get-Date -Format yyyyMMdd-HHmmss)) -Force
+        [IO.File]::WriteAllText($VhostPath, $updated, (New-Object Text.UTF8Encoding $false))
+        Write-Host "  [OK] 已移除静态站点 PHP handler: $(Split-Path $VhostPath -Leaf)" -ForegroundColor Green
+    }
+}
+function Set-NginxServerNames([string]$VhostPath, [string[]]$Names) {
+    if (-not (Test-Path $VhostPath)) { Write-Host "  [WARN] vhost 不存在: $VhostPath" -ForegroundColor Yellow; return }
+    $raw = Get-Content $VhostPath -Raw -Encoding UTF8
+    $value = ($Names | Where-Object { $_ } | Select-Object -Unique) -join ' '
+    $updated = [regex]::Replace($raw, '(?m)^\s*server_name\s+[^;]+;', "    server_name $value;")
+    if ($updated -ne $raw) {
+        Copy-Item $VhostPath ($VhostPath + '.bak-domain-' + (Get-Date -Format yyyyMMdd-HHmmss)) -Force
+        [IO.File]::WriteAllText($VhostPath, $updated, (New-Object Text.UTF8Encoding $false))
+        Write-Host "  [OK] server_name = $value" -ForegroundColor Green
+    }
+}
+$webNames = @($siteName)
+if ($domain -and $domain -ne $siteName) { $webNames += $domain }
+if ($Cfg['SERVER_IP'] -and $Cfg['SERVER_IP'] -ne '127.0.0.1') { $webNames += $Cfg['SERVER_IP'] }
+$vhostDir = Join-Path $confRoot 'vhost'
+Set-NginxServerNames (Join-Path $vhostDir "$siteName.conf") $webNames
+Disable-StaticPhpInclude (Join-Path $vhostDir "$siteName.conf")
+Set-NginxServerNames (Join-Path $vhostDir "$adminSiteName.conf") @($adminSiteName)
+Disable-StaticPhpInclude (Join-Path $vhostDir "$adminSiteName.conf")
+# Python 项目 vhost 同样不应残留 PHP handler；实际 API 流量走 C 端 /api/ 反代。
+Disable-StaticPhpInclude (Join-Path $vhostDir 'financial-api.conf')
+
+# admin 独立站点自身也提供 /admin/；根路径仅跳转到正确 base。
+$adminRewriteDir = Join-Path $confRoot "rewrite\$adminSiteName"
+if (-not (Test-Path $adminRewriteDir)) { New-Item -ItemType Directory -Path $adminRewriteDir -Force | Out-Null }
+$adminStandalone = $adminConf + @'
+
+location = / {
+    return 302 /admin/;
+}
+'@
+Set-Content (Join-Path $adminRewriteDir 'admin-spa.conf') -Value ($adminStandalone -replace '`n', "`r`n") -Encoding ASCII
+
+$t = & "$btRoot\nginx\nginx.exe" -p "$btRoot\nginx\" -t 2>&1
 if ($LASTEXITCODE -eq 0) { Restart-Service nginx -Force; Write-Host '  [OK] 槽位写入 + nginx 重启' -ForegroundColor Green }
 else { Write-Host "  [ERR] nginx 配置测试失败: $($t -join ' ')" -ForegroundColor Red; exit 1 }
+}
+
+Write-Host '── Apply：Python 项目元数据 ──' -ForegroundColor Cyan
+if ($script:TargetPythonName -and (Test-Path $siteDb) -and (Test-Path $registryPy)) {
+    & $registryPython $registryPy --db $siteDb --site 'financial-api' --python-name $script:TargetPythonName --backup
+    if ($LASTEXITCODE -ne 0) { Write-Host '[ERR] Python 展示元数据更新失败' -ForegroundColor Red; exit 1 }
+}
 
 Write-Host '── Apply：Python 项目承载壳 ──' -ForegroundColor Cyan
 if (-not (Get-Service $svcName -ErrorAction SilentlyContinue)) {
@@ -437,8 +628,11 @@ if (-not $SkipPG -and -not $pgDeferred) {
     & $pgExe -U postgres -h 127.0.0.1 -p 5432 -d postgres -c "DO `$$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='root') THEN CREATE ROLE root LOGIN SUPERUSER PASSWORD '$($Cfg['PG_PASSWORD'])'; END IF; END `$$;" 2>$null | Out-Null
     $dbExists = & $pgExe -U postgres -h 127.0.0.1 -p 5432 -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$($Cfg['POSTGRES_DB'])'" 2>$null
     if ($dbExists -ne '1') { & $pgExe -U postgres -h 127.0.0.1 -p 5432 -d postgres -c "CREATE DATABASE $($Cfg['POSTGRES_DB']) OWNER root;" 2>$null | Out-Null }
-    Set-Content 'C:\BtSoft\pgsql\version.pl' -Value $PGVersion -Encoding ASCII -NoNewline
-    ('{"password": "' + $Cfg['PG_PASSWORD'] + '"}') | Set-Content 'C:\BtSoft\panel\plugin\pgsql_manager\config.json' -Encoding ASCII
+    Set-Content (Join-Path $btRoot 'pgsql\version.pl') -Value $PGVersion -Encoding ASCII -NoNewline
+    $pgManagerConfig = Join-Path $btRoot 'panel\plugin\pgsql_manager\config.json'
+    if (Test-Path (Split-Path $pgManagerConfig -Parent)) {
+        ('{"password": "' + $Cfg['PG_PASSWORD'] + '"}') | Set-Content $pgManagerConfig -Encoding ASCII
+    }
     Write-Host '  [OK] root 角色 / 库 / 面板管理器接管（version.pl）' -ForegroundColor Green
     Write-Host '  [i] postgres/root 密码已统一为 env PG_PASSWORD；pg_hba 默认仅回环+内网，对外暴露前须改 scram 并收紧' -ForegroundColor Yellow
 }

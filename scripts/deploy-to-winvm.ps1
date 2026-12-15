@@ -10,7 +10,8 @@
 #   powershell -File scripts\deploy-to-winvm.ps1 financial-api -SkipPack
 #   powershell -File scripts\deploy-to-winvm.ps1 financial-api,mt5-bridge
 #
-# 前置：ssh alias `winvm`（~/.ssh/config），目标机已有 C:\deploy 骨架。
+# 前置：ssh alias（默认 winvm，可用 -SshHost 指定），目标机已有部署骨架
+#       （远程目录默认 C:/deploy，可用 -RemoteDeployRoot 改成其他盘/目录）。
 # ══════════════════════════════════════════════════════════════════
 
 param(
@@ -18,6 +19,8 @@ param(
     [string[]]$Components,
     [string]$Target = 'server-baota-win',
     [string]$SshHost = 'winvm',
+    [string]$RemoteDeployRoot = 'C:/deploy',
+    [string]$EnvFile = '',
     [switch]$SkipPack,
     [switch]$NoRestart,
     [switch]$Yes
@@ -25,8 +28,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+# -Components 是 string[]，但命令行 "a,b" 在不同 shell/调用方式下可能仍是单个元素。
+$Components = @($Components | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+if (-not $Components.Count) { throw '至少指定一个组件' }
 $DeployDir = Split-Path $PSScriptRoot -Parent
-$env:PATH = 'C:\Users\Administrator\.workbuddy\binaries\python\versions\3.13.12;' + $env:PATH
+. (Join-Path $PSScriptRoot '_ps-common.ps1')
+# config_loader 需要 Python 3.11+；Get-Python 可发现 WorkBuddy/PATH 解释器，
+# 将其目录临时前置给子进程，避免把某个用户的固定版本目录写死在脚本里。
+$hostPython = Get-Python
+$env:PATH = "$(Split-Path $hostPython -Parent);$env:PATH"
+$RemoteDeployRoot = $RemoteDeployRoot.TrimEnd('/')
+$remoteScripts = "$RemoteDeployRoot/scripts"
+$remotePackages = "$RemoteDeployRoot/dist/packages"
 
 function Step([string]$m) { Write-Host "`n[*] $m" -ForegroundColor Cyan }
 function Ok([string]$m)   { Write-Host "  [OK] $m" -ForegroundColor Green }
@@ -34,22 +47,26 @@ function Ok([string]$m)   { Write-Host "  [OK] $m" -ForegroundColor Green }
 # ── 1. 同步部署器脚本 + 项目配置 + env 模板（tar→scp→远端解包）──
 # 注意：不能用 `tar -czf - | ssh ... "tar -xzf -"` 管道方式——Windows OpenSSH
 # 会污染二进制 stdin（2026-12-08 实证报 Unrecognized archive format）。
-Step '同步 scripts/ project-configs/ → VM C:\deploy'
+Step "同步 scripts/ project-configs/ → $SshHost`:$RemoteDeployRoot"
 $tmpTar = Join-Path $env:TEMP 'deploy-sync.tgz'
 tar -czf $tmpTar -C $DeployDir scripts project-configs
 if ($LASTEXITCODE -ne 0) { throw '本地打包失败' }
-scp -q $tmpTar "${SshHost}:C:/deploy/.sync-scripts.tgz"
+scp -q $tmpTar "${SshHost}:$RemoteDeployRoot/.sync-scripts.tgz"
 if ($LASTEXITCODE -ne 0) { throw '脚本同步传输失败' }
-ssh $SshHost "tar -xzf C:/deploy/.sync-scripts.tgz -C C:/deploy && del C:\deploy\.sync-scripts.tgz"
+$remoteWinRoot = $RemoteDeployRoot.Replace('/', '\')
+ssh $SshHost "tar -xzf $RemoteDeployRoot/.sync-scripts.tgz -C $RemoteDeployRoot && del /f /q $remoteWinRoot\.sync-scripts.tgz"
 if ($LASTEXITCODE -ne 0) { throw '脚本同步失败' }
 Ok 'scripts/ + project-configs/ 已同步'
 
-Step '同步 assets/*.env.example → VM C:\deploy\configs'
+Step "同步 assets/*.env.example → $RemoteDeployRoot/configs"
+# 全新机器可能只有 scripts/dist，没有 configs；tar 不会自动创建抽取目标根目录。
+ssh $SshHost "if not exist $RemoteDeployRoot/configs mkdir $RemoteDeployRoot/configs"
+if ($LASTEXITCODE -ne 0) { throw "远端 configs 目录创建失败: $RemoteDeployRoot/configs" }
 tar -czf $tmpTar -C (Join-Path $DeployDir 'assets') .
 if ($LASTEXITCODE -ne 0) { throw '本地打包失败（assets）' }
-scp -q $tmpTar "${SshHost}:C:/deploy/.sync-assets.tgz"
+scp -q $tmpTar "${SshHost}:$RemoteDeployRoot/.sync-assets.tgz"
 if ($LASTEXITCODE -ne 0) { throw 'env 模板传输失败' }
-ssh $SshHost "tar -xzf C:/deploy/.sync-assets.tgz -C C:/deploy/configs && del C:\deploy\.sync-assets.tgz"
+ssh $SshHost "tar -xzf $RemoteDeployRoot/.sync-assets.tgz -C $RemoteDeployRoot/configs && del /f /q $remoteWinRoot\.sync-assets.tgz"
 Ok 'env 模板已同步'
 Remove-Item $tmpTar -ErrorAction SilentlyContinue
 
@@ -67,15 +84,16 @@ foreach ($c in $Components) {
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $pkg) { throw "找不到 $c 的包（先跑 pack.ps1 或去掉 -SkipPack）" }
     Step "传包 $($pkg.Name)"
-    scp $pkg.FullName "${SshHost}:C:/deploy/dist/packages/"
+    scp $pkg.FullName "${SshHost}:$remotePackages/"
     if ($LASTEXITCODE -ne 0) { throw "传包失败: $($pkg.Name)" }
-    Ok "$($pkg.Name) → C:\deploy\dist\packages\"
+    Ok "$($pkg.Name) → $remotePackages/"
 }
 
 # ── 4. 目标机部署 ──
 Step "目标机部署: $($Components -join ', ')"
 $deployArgs = @('powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-    'C:/deploy/scripts/deploy-win-baota.ps1') + $Components + @('-Target', $Target)
+    "$remoteScripts/deploy-win-baota.ps1", ($Components -join ','), '-Target', $Target)
+if ($EnvFile) { $deployArgs += @('-EnvFile', $EnvFile) }
 if ($NoRestart) { $deployArgs += '-NoRestart' }
 if ($Yes) { $deployArgs += '-Yes' }
 ssh $SshHost ($deployArgs -join ' ')

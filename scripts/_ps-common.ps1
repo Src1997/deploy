@@ -1,4 +1,4 @@
-# scripts/lib/_ps-common.ps1 -- Shared constants and helpers for PowerShell scripts
+﻿# scripts/lib/_ps-common.ps1 -- Shared constants and helpers for PowerShell scripts
 #
 # Dot-source this at the top of build.ps1 / pack.ps1 to get shared encoding
 # and logging helpers without duplicating definitions.
@@ -61,6 +61,73 @@ function Read-TextFile {
     return Get-Content $Path -Raw -Encoding UTF8
 }
 
+# -- 只补齐缺失/空的 env 键；已有非空值永不覆盖（不输出密钥值）--
+function Set-EnvMissingKeys {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][hashtable]$Values
+    )
+    if (-not (Test-Path $Path)) { throw "env 文件不存在: $Path" }
+    $raw = Read-TextFile $Path
+    $added = [System.Collections.Generic.List[string]]::new()
+    foreach ($key in $Values.Keys) {
+        $value = [string]$Values[$key]
+        if (-not $value) { continue }
+        $pattern = '(?m)^\s*' + [regex]::Escape($key) + '\s*=\s*(.*)$'
+        $match = [regex]::Match($raw, $pattern)
+        if ($match.Success) {
+            if ($match.Groups[1].Value.Trim().Trim('"').Trim("'")) { continue }
+            $raw = [regex]::Replace($raw, $pattern, "$key=$value", 1)
+            $added.Add($key)
+            continue
+        }
+        # 共享模板中的注释占位符（Linux 不渲染时保持注释，不影响启动）。
+        $placeholder = '(?m)^\s*#\s*' + [regex]::Escape($key) + '\s*=\s*__' + [regex]::Escape($key) + '__\s*$'
+        if ([regex]::IsMatch($raw, $placeholder)) {
+            $raw = [regex]::Replace($raw, $placeholder, "$key=$value", 1)
+        } else {
+            if (-not $raw.EndsWith("`n")) { $raw += "`n" }
+            $raw += "$key=$value`n"
+        }
+        $added.Add($key)
+    }
+    if ($added.Count) { Write-TextFile -Path $Path -Value $raw -NoNewline }
+    return @($added | Select-Object -Unique)
+}
+
+# -- 向逗号分隔的 CORS_ORIGINS 追加缺失来源，保留现有顺序与手工项 --
+function Add-EnvListValues {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Key,
+        [Parameter(Mandatory)][string[]]$Values
+    )
+    if (-not (Test-Path $Path)) { throw "env 文件不存在: $Path" }
+    $raw = Read-TextFile $Path
+    $pattern = '(?m)^\s*' + [regex]::Escape($Key) + '\s*=\s*(.*)$'
+    $match = [regex]::Match($raw, $pattern)
+    if (-not $match.Success) {
+        $line = "$Key=" + (($Values | Select-Object -Unique) -join ',')
+        if (-not $raw.EndsWith("`n")) { $raw += "`n" }
+        $raw += $line + "`n"
+        Write-TextFile -Path $Path -Value $raw -NoNewline
+        return $true
+    }
+    $existing = @($match.Groups[1].Value.Trim().Trim('"').Trim("'").Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $merged = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in $existing) { if (-not $merged.Contains($item)) { $merged.Add($item) } }
+    $changed = $false
+    foreach ($item in $Values) {
+        if ($item -and -not $merged.Contains($item)) { $merged.Add($item); $changed = $true }
+    }
+    if ($changed) {
+        $newLine = "$Key=" + ($merged -join ',')
+        $raw = [regex]::Replace($raw, $pattern, $newLine, 1)
+        Write-TextFile -Path $Path -Value $raw -NoNewline
+    }
+    return $changed
+}
+
 # -- 构建产物目录硬删除（沙箱兼容）--
 # 背景（2026-10-22）：本机 PowerShell 的 Remove-Item 被 safe-delete 垫片拦截，
 # 大目录（>50 文件）走 genie-trash 失败 → fail-closed 异常，构建中断。
@@ -98,9 +165,14 @@ function Get-Python {
     # 1) WorkBuddy managed binary (preferred)
     $wb = Join-Path $env:USERPROFILE '.workbuddy\binaries\python\versions'
     if (Test-Path $wb) {
-        $found = Get-ChildItem $wb -Filter 'python.exe' -Recurse -File |
-            Sort-Object FullName | Select-Object -First 1
-        if ($found) { $candidates += $found.FullName }
+        # 不用 -Recurse -File + Filter：部分 WorkBuddy 版本目录含 reparse point，
+        # PS5.1 下可能枚举出空结果；逐层定位版本目录更稳定。
+        $found = @(Get-ChildItem $wb -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'python.exe' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1)
+        if ($found.Count) { $candidates += $found[0] }
     }
     # 2) python3 / python on PATH
     foreach ($c in @('python3', 'python')) {
@@ -113,4 +185,50 @@ function Get-Python {
         } catch { }
     }
     throw "No usable python3/python found (Windows Store placeholder excluded). Install Python 3.11+ or add to PATH."
+}
+
+# -- 宝塔 Windows 根目录定位（面板允许装到任意盘/目录）--
+function Resolve-BtSoftRoot {
+    param(
+        [string]$ConfiguredRoot = '',
+        [string]$NginxConf = ''
+    )
+
+    if ($ConfiguredRoot) {
+        return ($ConfiguredRoot -replace '/', '\').TrimEnd('\')
+    }
+
+    $candidates = @()
+    $nginxConf = $NginxConf -replace '/', '\'
+    if ($nginxConf -match '^(.+)\\nginx\\conf\\?$') {
+        $candidates += $Matches[1]
+    }
+    try {
+        $panelSvc = Get-CimInstance Win32_Service -Filter "Name='btPanel'" -ErrorAction Stop
+        if ($panelSvc.PathName -match '^"?([A-Za-z]:\\.*?\\panel)\\btPanel\.exe') {
+            $candidates += Split-Path $Matches[1] -Parent
+        }
+    } catch { }
+    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+        if ($drive.IsReady -and $drive.DriveType -eq 'Fixed') {
+            $candidates += (Join-Path $drive.Name 'BtSoft')
+        }
+    }
+
+    foreach ($cand in @($candidates | Select-Object -Unique)) {
+        if (-not $cand -or -not (Test-Path $cand)) { continue }
+        $cfgPath = Join-Path $cand 'panel\config\config.json'
+        if (Test-Path $cfgPath) {
+            try {
+                $setupPath = ((Get-Content $cfgPath -Raw -Encoding UTF8) | ConvertFrom-Json).setup_path
+                if ($setupPath) { $cand = $setupPath -replace '/', '\' }
+            } catch { }
+            return $cand.TrimEnd('\')
+        }
+        if (Test-Path (Join-Path $cand 'panel\btPanel.exe')) {
+            return $cand.TrimEnd('\')
+        }
+    }
+
+    return (Join-Path $env:SystemDrive 'BtSoft')
 }

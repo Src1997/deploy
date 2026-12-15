@@ -1,4 +1,4 @@
-# Worker guard for financial-api (winvm) - runs via schtasks every 5 minutes.
+﻿# Worker guard for financial-api (winvm) - runs via schtasks every 5 minutes.
 # Ensures arq worker is alive; starts streaming worker only when crawler is
 # enabled in this deployment (APP_ROLE=api -> streaming exits by design).
 # 2026-11-27: winvm never had workers deployed; /health/detailed degraded
@@ -9,13 +9,51 @@
 # ssh session. Always trigger via `schtasks /run /tn financial-workers-guard`.
 
 $ErrorActionPreference = 'Continue'
-$pkg = 'C:/wwwroot/project/financial/financial-api/package/package'
+$ScriptsDir = $PSScriptRoot
+$DeployRoot = Split-Path $ScriptsDir -Parent
+. (Join-Path $ScriptsDir '_ps-common.ps1')
+
+# 路径来源优先级：面板 financial-api 项目 DIR → 唯一可用的 env PROJECT_BASE →
+# 脚本相邻部署根下的标准布局。禁止把 wwwroot 或 deploy 固定在 C 盘。
+$projectBase = $null
+$envFiles = @()
+if ($env:DEPLOY_ENV_FILE) {
+    $envFiles += $env:DEPLOY_ENV_FILE
+} elseif (Test-Path (Join-Path $DeployRoot 'deploy.env')) {
+    $envFiles += (Join-Path $DeployRoot 'deploy.env')
+} else {
+    $envFiles += @(Get-ChildItem $DeployRoot -Filter 'deploy.env.*' -File -ErrorAction SilentlyContinue)
+}
+if ($envFiles.Count -eq 1 -and (Test-Path ([string]$envFiles[0]))) {
+    foreach ($line in (Read-TextFile ([string]$envFiles[0])) -split "`r?`n") {
+        if ($line -match '^\s*PROJECT_BASE\s*=\s*(.+?)\s*$') {
+            $projectBase = $Matches[1].Trim('"').Trim("'") -replace '/', '\'
+        }
+    }
+}
+
+$pkg = $null
+$btRoot = Resolve-BtSoftRoot
+$serviceJson = Join-Path $btRoot 'python_site\financial-api\service.json'
+if (Test-Path $serviceJson) {
+    try {
+        $service = Read-TextFile $serviceJson | ConvertFrom-Json
+        $dirEnv = @($service.envs) | Where-Object { $_ -match '^DIR=' } | Select-Object -First 1
+        if ($dirEnv) { $pkg = ($dirEnv -replace '^DIR=', '') }
+    } catch { }
+}
+if (-not $pkg -and $projectBase) {
+    $pkg = Join-Path $projectBase 'financial\financial-api\package\package'
+}
+if (-not $pkg) {
+    $pkg = Join-Path $DeployRoot 'wwwroot\project\financial\financial-api\package\package'
+}
 $py = Join-Path $pkg '.venv\Scripts\python.exe'
-$logs = Join-Path $pkg 'logs'
-New-Item $logs -ItemType Directory -Force | Out-Null
 
 # Package mid-deploy or venv missing -> skip this cycle.
 if (-not (Test-Path $py)) { exit 0 }
+$logs = Join-Path $pkg 'logs'
+New-Item $logs -ItemType Directory -Force | Out-Null
 
 # w4 (2026-11-27): startup grace period exemption.
 # The schtasks cadence (every 5 min) can land inside a deployment window:
@@ -26,7 +64,7 @@ if (-not (Test-Path $py)) { exit 0 }
 #      the mid-deploy mtime check for this single cycle (marker consumed).
 #   2. Any non-venv package file written within the last 90s -> mid-deploy,
 #      skip this cycle.
-$nowaitFlag = 'C:\deploy\scripts\worker-guard.nowait'
+$nowaitFlag = Join-Path $ScriptsDir 'worker-guard.nowait'
 $skipDeployCheck = $false
 if (Test-Path $nowaitFlag) {
     $skipDeployCheck = $true

@@ -19,10 +19,11 @@ Python 项目/PostgreSQL（全部走宝塔，2026-12-08 拍板），MT5 行情�
 | 什么 | 在哪 |
 |---|---|
 | 宝塔面板 | VM 上 http://127.0.0.1:8888/<admin_path>（admin_path 与账号见面板；NAT 未转发 8888 时宿主先开 SSH 隧道 `ssh -N -L 8888:127.0.0.1:8888 winvm`） |
-| 网站 | 面板 → 网站 → PHP项目 → fin.local（root = C:\wwwroot\project\financial\financial-web\dist） |
+| C 端（前端静态） | 面板 → 网站 → HTML项目 → fin.local（`project_type=html`；root = C:\wwwroot\project\financial\financial-web\dist） |
+| Admin（前端静态） | 面板 → 网站 → HTML项目 → financial-admin.local（同为 HTML 前端；正式入口 `/admin/`，root = C:\wwwroot\project\financial\financial-admin\dist） |
 | Python 项目 | 面板 → 网站 → Python项目 → financial-api（对应 Windows 服务 `python_site_financial-api`） |
 | MT5 桥守护 | 面板 → 计划任务 → 「MT5桥守护」（每 5 分钟） |
-| Redis | 面板 → 软件商店 → Redis（无密码，仅内网） |
+| Redis | 面板 → 软件商店 → Redis（仅本机监听，需要密码；见受控 env `REDIS_PASSWORD`） |
 | PostgreSQL | 服务 `postgresql-x64-16`（EDB 16.9 装在 C:\BtSoft\pgsql\16，**面板 PG 管理器托管**，version.pl 接管）。⚠️ 面板原生装不了 PG16，根因见 §10.1.1 |
 | 部署脚本 | 目标机 C:\deploy\scripts\deploy-win-baota.ps1；仓库 D:\Workspace\deploy |
 
@@ -45,6 +46,17 @@ ssh winvm "powershell -ExecutionPolicy Bypass -File C:/deploy/scripts/deploy-win
 
 脚本会自动做：宝塔前置校验 → 备份 → 解压新代码 → 装依赖 → 数据迁移 → 重启服务 → 健康检查。
 失败会保留备份并提示回滚命令。
+
+多组件也可一条命令完成“同步工具箱 → 打包 → 传包 → 部署”。A 机示例：
+
+```powershell
+pwsh -File scripts/deploy-to-winvm.ps1 financial-api,financial-web `
+  -SshHost serverA-win -EnvFile C:/deploy/deploy.env.serverA-win -Yes
+# 已有包时加 -SkipPack；组件既可用逗号分隔，也可用 PowerShell 数组。
+```
+
+`-EnvFile` 会传到远端部署器，避免误用默认 `deploy.env.server-baota-win`。
+远端解包/删除使用 Windows cmd 兼容路径，组件参数统一规范化后再查找最新包。
 
 ## 4. 日常操作速查
 
@@ -133,6 +145,47 @@ schtasks `\financial-workers-guard` 每 5 分钟跑 `C:\deploy\scripts\win-worke
   字节默认页，不是站点）——web 验证必须用 `http://192.168.31.200/` 或
   `Host: fin.local`（D-F1 口径，2026-11-27 再次踩到）。
 
+## 9.1 MT5 部署形态：服务器 DB 与客户本地 HTTP 严格分开
+
+| 形态 | 适用 | 桥配置 | 账号来源 | 数据去向 |
+|---|---|---|---|---|
+| `server-db`（纯 Win 服务器） | MT5 终端与 API/PG 同机，A 机即用此模式 | `accounts_from_db=true`、`persist_to_db=true`、`uploader.enabled=false`、`preflight.check_cloud=false`、`reuse_session=false` | `fin_mt5_accounts`，密码为 Fernet 密文 | 桥直接写 `fin_mt5_snapshots/deals/positions` 等表；Redis 发布仍受 admin `mt5.feed_enabled` 控制 |
+| `local-http`（客户本地采集器） | 客户电脑运行 MT5，不在服务器上 | `accounts_from_db=false`、`persist_to_db=false`、`uploader.enabled=true` | 本机 `config/accounts.json` | 通过 `/api/mt5-collector/ingest` 与 per-user 上报 Key 写远端 API |
+
+服务器 DB 模式的密钥必须满足：
+
+- API `.env` 的 `EA_MT5_PASSWORD_FERNET_KEY` 与受控 `deploy.env` 完全一致；桥 runner 从后者注入 `MT5_BRIDGE_FERNET_KEY`。
+- 首次由部署器生成并回填；已有密文后**禁止轮换**，否则历史密码无法解密。
+- `PG_PASSWORD` 由 runner 注入 `MT5_BRIDGE_DB_PASSWORD`，不要写进 `config.ini`。
+
+首次把已有 `accounts.json` 导入服务器库（只执行一次；导入后将源文件移出桥配置）：
+
+```powershell
+$env:MT5_BRIDGE_FERNET_KEY = '<从受控 env 读取，勿写入命令行历史/文档>'
+C:\wwwroot\project\mt5-bridge\package\.venv\Scripts\python.exe `
+  C:\wwwroot\project\mt5-bridge\package\scripts\migrate_password_encrypt.py `
+  --host 127.0.0.1 --port 5432 --user root --database quant_zc `
+  --accounts-json C:\path\to\accounts.json `
+  --owner-user-id seed_admin --from-channel local_agent --to-channel remote_bridge `
+  --dry-run
+# dry-run 成功后去掉 --dry-run；PG 密码用 PGPASSWORD 或受控环境注入。
+```
+
+日常收敛与任务注册：
+
+```powershell
+powershell -File C:\deploy\scripts\ops\configure-mt5-server-db.ps1 `
+  -EnvFile C:\deploy\deploy.env.serverA-win `
+  -PackageDir C:\wwwroot\project\mt5-bridge\package
+powershell -File C:\deploy\scripts\ops\register-mt5-task.ps1 `
+  -TaskName MT5BridgeA -RunnerPath C:\deploy\scripts\win-mt5-bridge-runner.ps1 `
+  -EnvFile C:\deploy\deploy.env.serverA-win `
+  -PackageDir C:\wwwroot\project\mt5-bridge\package
+```
+
+`/health` 必须看到 `accountsFromDb=true`、`dbPersistEnabled=true`、`uploaderEnabled=false`。
+MT5 桥必须与已登录桌面用户同会话；可断开 RDP，但不能注销 Windows。
+
 ## 10. 新机初始化（2026-12-08 固化）
 
 新装 WinServer + 宝塔的机器，装机顺序：
@@ -143,8 +196,9 @@ schtasks `\financial-workers-guard` 每 5 分钟跑 `C:\deploy\scripts\win-worke
    assets\ 的 env 模板）+ deploy.env.server-baota-win
 3. **跑 bootstrap**（目标机）：`powershell -ExecutionPolicy Bypass -File
    C:\deploy\scripts\ops\bootstrap-winvm.ps1` —— 自动完成：API 密钥读取回填 env、
-   站点 fin.local、nginx /api/ 反代 + /admin/ alias 槽位、Python 项目承载壳注册、
-   **PG 安装/接管**（按 OS 自动选路，见下）、root/quant_zc 初始化、自检汇总
+   C 端 `fin.local` 与 admin 独立静态条目、nginx `/api/` 反代 + `/admin/` alias +
+   C 端 history SPA 回退、Python 项目承载壳注册、**PG 安装/接管**（按 OS 自动选路，见下）、
+   root/quant_zc 初始化、自检汇总。已有受支持 PG（含 Server 2022 上的 EDB PG19）时加 `-SkipPG`。
 4. **正常部署**：pack → scp → deploy-win-baota.ps1（api 首次部署后 set_python_site
    换真实 uvicorn 命令 → -RestartOnly）
 
@@ -156,7 +210,7 @@ schtasks `\financial-workers-guard` 每 5 分钟跑 `C:\deploy\scripts\win-worke
 |---|---|---|
 | **2019**（唯一在证版本） | 11~15（bt.cn 有 postgresql-15.1 包，314MB 实证 200） | 面板 UI 装 PG15.1 → bootstrap 接管/对齐密码/建库 |
 | **2016** | 11~15 | 理论可行，未验证 |
-| **2022 / 2025** | 只有 11 | **版本硬门槛拒绝**（应用 schema 需 PG15+）→ 提示重装 Server 2019，不做任何现场绕行 |
+| **2022 / 2025** | 只有 11 | 面板自动安装路径不满足应用 PG15+ 要求；若机器已有受支持的 PG15+（A 机为 EDB PG19），用 `-SkipPG` 跳过面板安装并显式提供 `PG_ROOT/PG_SERVICE_NAME/PG_USER/PG_PASSWORD`，仍执行版本与连接校验 |
 
 流程：bootstrap -Plan 检出 OS/白名单 → 面板 UI 装 PG15.1 → bootstrap -Apply 自动完成
 服务拉起、postgres 密码对齐（面板随机密码 → pg_hba 临时 trust → ALTER USER → 还原，
@@ -167,7 +221,7 @@ schtasks `\financial-workers-guard` 每 5 分钟跑 `C:\deploy\scripts\win-worke
 | 陷阱 | 处置 |
 |---|---|
 | 面板「Python环境管理」30 个版本**全是 PyPy** | 只当承载壳展示用；venv 基座固定系统 CPython（WIN_PYTHON），部署器建 venv |
-| 面板 PG 白名单按 OS：2019/2016→11~15（bt.cn 实证有 15.1 包 314MB），2022/2025→只有 11（无 Windows 16.x，404 实证）；应用 schema 要 PG15+ | 只支持 2019/2016：面板原生装 15.1 + bootstrap 接管/密码对齐；2022/2025 版本硬门槛拒绝部署 |
+| 面板 PG 白名单按 OS：2019/2016→11~15，2022/2025→只有 11；应用 schema 要 PG15+ | 2019/2016 可走面板 PG15 + bootstrap 接管；2022/2025 不强行用 PG11，已有 PG15+ 时走 `-SkipPG` 接管现有实例 |
 | ★**面板 PG 管理器在 WS2022/WS2025 上根本装不了**（2026-12-08 读插件源码实证） | 见下方 §10.1.1 根因拆解；结论：WS2025 只能装 PG11、WS2022 也只能装 PG11，应用要 PG15+ 就必须走 binaries zip 绕过 |
 | PS5.1 默认按 **GBK 读 env 文件**（无 BOM UTF-8 的中文注释尾字节会吞 CRLF）→ 注释与下一行合并、紧随的键丢失 | bootstrap 已固定 `-Encoding UTF8` 读 env；env 回填一律 UTF-8 写（ASCII 写毁中文） |
 | PS5.1 `-File` 下**未知命名参数不报错**，静默落进 $args（实证：`-Apply` 假跑成默认 Plan 且 exit 0） | bootstrap 同时接受 `-Mode Apply` 与 `-Apply/-Plan` 开关；$args 非空即 fail loud |
@@ -184,6 +238,13 @@ schtasks `\financial-workers-guard` 每 5 分钟跑 `C:\deploy\scripts\win-worke
 | PS5.1 `Set-Content -Encoding UTF8` 写 JSON 带 BOM → 宝塔 wrapper 解析卡死、服务 `net start` 报 2186「服务没有响应控制功能」 | 改 `service.json` 的 shell 必须用 `[IO.File]::WriteAllText($p,$json,(New-Object Text.UTF8Encoding $false))` 写无 BOM；随后经 schtasks 提权启动（2026-12-08 实证） |
 | ~~api 迁移依赖 `fin_mt5_*` 五表（桥带外建表，不走 alembic）~~ **2026-12-08 已改所有权** | 建表 owner 改为 alembic（真源 `financial-api/app/db/mt5_ddl.py`）：`b8c9d0e1f2a5` 链上首个触碰表族的迁移先幂等建表再加列，`b5c6d7e8f9a0` 补建+校验。新库直接 `alembic upgrade head` 即可，bootstrap 不再手工应用 init_tables.sql，也无需先部署桥 |
 | WSL 已弃用 | L1 回归用 Git Bash：`PYTHON=/d/.../python.exe bash tests/run-all.sh`（套件调 python3，须 PYTHON 覆盖） |
+| 面板/站点/PG 装到 D 盘等非系统盘 | `BT_SOFT_ROOT` 可显式覆盖；留空时按 `btPanel` 服务路径、`config.json setup_path`、nginx conf 和固定磁盘自动解析。`PROJECT_BASE`、`PACKAGES_DIR`、`PG_ROOT` 同样按目标机填写，禁止默认假设 C 盘 |
+| 全新机器缺 `C:\deploy\configs` | `deploy-to-winvm.ps1` 会先创建远端目录再上传 `assets/`；首次 API 部署若缺 `financial-api.env.example`，会在 pip 前 fail-loud，不再等 alembic 报 `POSTGRES_PASSWORD missing` |
+| 面板 Python 项目停在占位 `sleep(3600)` | 部署器在重启 service 组件前把 TOML 的 `cmd_win` 写入 `service.json`（无 BOM UTF-8）并校正 `DIR`，随后用有界 `sc stop/start` 与健康门验证 |
+| 健康检查/服务停止无限等待、部署锁不释放 | 健康检查使用有界 HttpWebRequest（默认 12 次×5s）；服务停止最多等 10s；锁等待最多 20 分钟，新鲜锁不会被强删 |
+| MT5 桥 numpy C 扩展 DLL 初始化失败 | CPython 3.13.11 + `numpy 2.5.5` 在 Server 2022 实测失败；`numpy==2.2.6` + MT5 5.0.6090 导入正常，版本已固定在桥 requirements。无需为此更换 Python |
+| HTTP uploader 模式下 `mt5.feed_enabled` 读到 false | 桥不直连 DB 时无法读 admin 软开关；在目标机 `[redis] feed_enabled_override=true` 显式接管。不配置仍保持读 DB、失败关闭 |
+| user-session 桥需要上报 Key 等机器环境变量 | 目标 env 配置 `WIN_RUNNER_MT5_BRIDGE` 包装脚本与 `WIN_TASK_MT5_BRIDGE` 交互计划任务；部署器通过任务启动并等待端口。任务必须以已登录桌面用户运行 |
 
 ### 10.1.1 为什么「宝塔 Windows 面板装不了 pgsql」（2026-12-08 读插件源码实证）
 
