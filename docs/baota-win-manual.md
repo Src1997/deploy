@@ -1,24 +1,29 @@
-# winvm（192.168.31.200）宝塔化部署 · 人工使用文档
+# winvm 宝塔化部署 · 人工使用文档
 
 > 给人类运维的日常操作手册。技术细节与 AI 协作流程见
 > [baota-win-ai-guide.md](baota-win-ai-guide.md) 与 [baota-win-implementation-2026-11-25.md](baota-win-implementation-2026-11-25.md)。
+>
+> ★ 2026-12-08 三装机定版：目标系统 **Windows Server 2019**（NAT 模式，
+> 宿主经 `127.0.0.1:2224 → guest 22` SSH）。PG = **宝塔面板原生安装 15.1**
+> （2019 白名单放行；2022/2025 白名单只有 11 → 版本硬门槛拒绝部署，
+> 无绕行方案）。新机装机用 `scripts\ops\bootstrap-winvm.ps1`（见 §10）。
 
 ## 1. 这台机器是什么
 
-winvm 是金融项目的 Windows 全栈部署机：宝塔面板统一管理网站/nginx/Redis/Python 项目，
-PostgreSQL 走原生 Windows 服务，MT5 行情桥跑在管理员桌面会话。**没有 NSSM**，
-一切"后台服务"不是宝塔项目就是原生服务。
+winvm 是金融项目的 Windows 全栈部署机：宝塔面板统一管理网站/nginx/Redis/
+Python 项目/PostgreSQL（全部走宝塔，2026-12-08 拍板），MT5 行情桥跑在管理员
+桌面会话。**没有 NSSM**，一切"后台服务"不是宝塔项目就是原生服务。
 
 ## 2. 常用入口
 
 | 什么 | 在哪 |
 |---|---|
-| 宝塔面板 | http://192.168.31.200:8888/J0w3RuMt （账号 6cWqvAfY，见密码管理器） |
-| 网站 | 面板 → 网站 → fin.local（root = C:\wwwroot\project\financial\financial-web\dist） |
-| Python 项目 | 面板 → Python项目 → financial-api（对应 Windows 服务 `python_site_financial-api`） |
+| 宝塔面板 | VM 上 http://127.0.0.1:8888/<admin_path>（admin_path 与账号见面板；NAT 未转发 8888 时宿主先开 SSH 隧道 `ssh -N -L 8888:127.0.0.1:8888 winvm`） |
+| 网站 | 面板 → 网站 → PHP项目 → fin.local（root = C:\wwwroot\project\financial\financial-web\dist） |
+| Python 项目 | 面板 → 网站 → Python项目 → financial-api（对应 Windows 服务 `python_site_financial-api`） |
 | MT5 桥守护 | 面板 → 计划任务 → 「MT5桥守护」（每 5 分钟） |
 | Redis | 面板 → 软件商店 → Redis（无密码，仅内网） |
-| PostgreSQL | 服务 `postgresql-quant`（**不走宝塔**，数据在 C:\opt\pgsql\data-quant） |
+| PostgreSQL | 服务 `postgresql-x64-16`（EDB 16.9 装在 C:\BtSoft\pgsql\16，**面板 PG 管理器托管**，version.pl 接管）。⚠️ 面板原生装不了 PG16，根因见 §10.1.1 |
 | 部署脚本 | 目标机 C:\deploy\scripts\deploy-win-baota.ps1；仓库 D:\Workspace\deploy |
 
 ## 3. 发一次版（标准流程）
@@ -66,7 +71,7 @@ http://192.168.31.200/api/health （应返回含 `"status":"ok"`）。
 |---|---|
 | 网站打不开 | 远程桌面登录 winvm → 宝塔面板 → 网站，看 nginx 是否运行、站点是否停止 |
 | /api/health 报错 | 面板 → Python项目 → financial-api → 日志，或直接重启项目；服务名 `python_site_financial-api` 也可在 services.msc 重启 |
-| 数据库错误 | services.msc → `postgresql-quant` 是否运行（PG 不归宝塔管） |
+| 数据库错误 | services.msc → `postgresql-x64-16` 是否运行（PG16 不归宝塔管；启动失败看 `C:\BtSoft\pgsql\16\data\pg.log`） |
 | 行情不动（MT5 桥） | ① 等 5 分钟（守护任务会自动拉起）② 不行就远程桌面确认 **Administrator 已登录桌面**（桥跑在桌面会话里，注销会挂）③ 手动跑任务计划程序里的 `mt5-bridge` 任务 |
 | 部署失败 | 输出里有备份路径；用 `-Rollback` 回滚后排查，别硬再发 |
 | 忘记面板密码 | winvm 上管理员 PowerShell 执行 `cd C:\BtSoft\panel && python tools.py panel` 重置 |
@@ -77,7 +82,7 @@ http://192.168.31.200/api/health （应返回含 `"status":"ok"`）。
 |---|---|
 | 宝塔面板服务 | btPanel/btTask/BTAGService 可能 Stopped（8888 不通、deploy preflight 失败"无法连接远程服务器"）→ 管理员 PowerShell：`Start-Service btPanel,btTask,BTAGService`；**建议核查其自启配置** |
 | api 服务 | `python_site_financial-api` 可能 Stopped → services.msc 或面板启动 |
-| MT5 桥 | 计划任务 `mt5-bridge` 触发器=**登录时**、仅交互式——必须 **Administrator 登录桌面**才自动拉起；登录后看 `/health`（mt5Initialized）与日志（启动窗口期 10:29 类 `-10004` 为 MT5 终端重连瞬态，恢复后应归零） |
+| MT5 桥 | 计划任务 `mt5-bridge` **每 5 分钟**、仅交互式（`/it`）——必须 **Administrator 已登录桌面**；任务执行 `package\run_bridge_task.bat`，检测 9199 未监听才拉起，进程在 Session 1。再看 `/health`（`mt5Initialized`）：若为 false，通常是 **MT5 终端未启动/未登录**——桥每 10s 探测 `terminal64.exe`，登录后自动 initialize（2026-12-08 实测） |
 | RCC 配置 | 若发现 api→桥 401/地址缺失，查 `fin_data_source_configs` 的 `ea.api_base_url` / `ea.api_token`（2026-11-26 曾发现丢失并补插；token 与桥 config.ini `[server] api_token` 同值） |
 | 前端验证 | 浏览器访问 `http://192.168.31.200/`（注意：**127.0.0.1 Host 会落 nginx 默认 server**，非 D-F1 复发） |
 
@@ -127,3 +132,98 @@ schtasks `\financial-workers-guard` 每 5 分钟跑 `C:\deploy\scripts\win-worke
 - winvm 上 `Invoke-WebRequest http://127.0.0.1/` 落 **nginx 默认 server**（返回 640
   字节默认页，不是站点）——web 验证必须用 `http://192.168.31.200/` 或
   `Host: fin.local`（D-F1 口径，2026-11-27 再次踩到）。
+
+## 10. 新机初始化（2026-12-08 固化）
+
+新装 WinServer + 宝塔的机器，装机顺序：
+
+1. **面板 UI 手动**：装宝塔 → 软件商店装 nginx / Redis / PostgreSQL管理器 / Python管理器 →
+   面板设置开启 API 接口 → 装**系统级 CPython 3.11+**（tomllib 必需）
+2. **同步工具箱**：`C:\deploy\` 下放 scripts\ + project-configs\ + configs\（= 仓库
+   assets\ 的 env 模板）+ deploy.env.server-baota-win
+3. **跑 bootstrap**（目标机）：`powershell -ExecutionPolicy Bypass -File
+   C:\deploy\scripts\ops\bootstrap-winvm.ps1` —— 自动完成：API 密钥读取回填 env、
+   站点 fin.local、nginx /api/ 反代 + /admin/ alias 槽位、Python 项目承载壳注册、
+   **PG 安装/接管**（按 OS 自动选路，见下）、root/quant_zc 初始化、自检汇总
+4. **正常部署**：pack → scp → deploy-win-baota.ps1（api 首次部署后 set_python_site
+   换真实 uvicorn 命令 → -RestartOnly）
+
+### 10.0 PG 单一路径与版本硬门槛（2026-12-08 拍板）
+
+**PG 一律面板原生安装，工具箱只有这一条路，无绕行方案**（交付包/EDB 安装器路径已删除）。
+
+| OS | 面板白名单 | 结果 |
+|---|---|---|
+| **2019**（唯一在证版本） | 11~15（bt.cn 有 postgresql-15.1 包，314MB 实证 200） | 面板 UI 装 PG15.1 → bootstrap 接管/对齐密码/建库 |
+| **2016** | 11~15 | 理论可行，未验证 |
+| **2022 / 2025** | 只有 11 | **版本硬门槛拒绝**（应用 schema 需 PG15+）→ 提示重装 Server 2019，不做任何现场绕行 |
+
+流程：bootstrap -Plan 检出 OS/白名单 → 面板 UI 装 PG15.1 → bootstrap -Apply 自动完成
+服务拉起、postgres 密码对齐（面板随机密码 → pg_hba 临时 trust → ALTER USER → 还原，
+还原后面板默认即 scram）、root/quant_zc 建、version.pl + 管理器 config.json 接管。
+
+### 10.1 版本陷阱清单（2026-12-08 实证）
+
+| 陷阱 | 处置 |
+|---|---|
+| 面板「Python环境管理」30 个版本**全是 PyPy** | 只当承载壳展示用；venv 基座固定系统 CPython（WIN_PYTHON），部署器建 venv |
+| 面板 PG 白名单按 OS：2019/2016→11~15（bt.cn 实证有 15.1 包 314MB），2022/2025→只有 11（无 Windows 16.x，404 实证）；应用 schema 要 PG15+ | 只支持 2019/2016：面板原生装 15.1 + bootstrap 接管/密码对齐；2022/2025 版本硬门槛拒绝部署 |
+| ★**面板 PG 管理器在 WS2022/WS2025 上根本装不了**（2026-12-08 读插件源码实证） | 见下方 §10.1.1 根因拆解；结论：WS2025 只能装 PG11、WS2022 也只能装 PG11，应用要 PG15+ 就必须走 binaries zip 绕过 |
+| PS5.1 默认按 **GBK 读 env 文件**（无 BOM UTF-8 的中文注释尾字节会吞 CRLF）→ 注释与下一行合并、紧随的键丢失 | bootstrap 已固定 `-Encoding UTF8` 读 env；env 回填一律 UTF-8 写（ASCII 写毁中文） |
+| PS5.1 `-File` 下**未知命名参数不报错**，静默落进 $args（实证：`-Apply` 假跑成默认 Plan 且 exit 0） | bootstrap 同时接受 `-Mode Apply` 与 `-Apply/-Plan` 开关；$args 非空即 fail loud |
+| 新面板 API 响应是 **UTF-8**（旧 8.5.2 是 GBK）；固定 GBK 解码会把中文读成乱码、中文匹配全失效 | bootstrap Invoke-Bt 已改"严格 UTF-8 优先、非法字节回落 GBK"双解码 |
+| PS5.1 原生参数**剥离内嵌双引号**（`python -c 'print("ok")'` → NameError） | -c 探测一律用无引号表达式（如 `import tomllib` 靠退出码） |
+| 新面板建站 `site/add_site` **带 version='00' 会 500"不支持的PHP版本"但记录其实已建** | 建站不带 version 参数；响应"域名已存在"= 之前半成功，直接接管 |
+| 新面板无可用站点列表路由（get_site_list 等 404） | 按 get_site_info(siteid) 逐个扫 1..60 按名解析 id（bootstrap Resolve-SiteId） |
+| EDB 安装器在 **SSH stdin 管道会话**必挂；官方 binaries 直接在 VM 跑 `initdb` 也必挂（`0xC0000135`，WS2025 实证） | ★2026-12-08 拍板：**放弃一切 PG 绕行**。OS 版本硬门槛——2019 面板原生装 15.1；2022/2025 直接拒绝并提示重装（绕行脚本 prepare-pg16-data.ps1/install-pg.ps1 已删除） |
+| 面板 API 密钥重装即变 | bootstrap 自动读 config/api.json 回填 env；旧密钥 500 INTERNAL_ERROR |
+| 新面板路由/参数变化 | 路径式 `module/action` 仍通；旧 `site/AddSite` webname 契约已弃（legacy-go 适配器保留给旧面板） |
+| 面板 Python 项目创建时会**实际执行启动命令**验证 | 项目目录须先有 `.venv\Scripts\python.exe`（bootstrap 先建裸 venv）；注册用占位命令，部署后 set_python_site 换真实命令 |
+| ~~★遗留未解（2026-12-08）：initdb 真模式 `0xC0000135`~~ **已用版本门槛闭环** | 静态依赖全齐、UCRT/VC++ 重装无效、PATH/CD/提权均无效 → **结论：WS2025 环境问题，不修**。工具箱改为 OS 版本硬门槛（2019 才放行），绕行脚本已删除 |
+| 新面板 `site/add_site` 在站点记录已落盘后仍可能返回 500「不支持的 PHP 版本: 」 | bootstrap 已改：API 响应失败时回查 `get_site_info`，能解析到站点即视为成功并回填 `BT_SITE_ID`（2026-12-08 修复） |
+| PS5.1 `Set-Content -Encoding UTF8` 写 JSON 带 BOM → 宝塔 wrapper 解析卡死、服务 `net start` 报 2186「服务没有响应控制功能」 | 改 `service.json` 的 shell 必须用 `[IO.File]::WriteAllText($p,$json,(New-Object Text.UTF8Encoding $false))` 写无 BOM；随后经 schtasks 提权启动（2026-12-08 实证） |
+| ~~api 迁移依赖 `fin_mt5_*` 五表（桥带外建表，不走 alembic）~~ **2026-12-08 已改所有权** | 建表 owner 改为 alembic（真源 `financial-api/app/db/mt5_ddl.py`）：`b8c9d0e1f2a5` 链上首个触碰表族的迁移先幂等建表再加列，`b5c6d7e8f9a0` 补建+校验。新库直接 `alembic upgrade head` 即可，bootstrap 不再手工应用 init_tables.sql，也无需先部署桥 |
+| WSL 已弃用 | L1 回归用 Git Bash：`PYTHON=/d/.../python.exe bash tests/run-all.sh`（套件调 python3，须 PYTHON 覆盖） |
+
+### 10.1.1 为什么「宝塔 Windows 面板装不了 pgsql」（2026-12-08 读插件源码实证）
+
+现象：面板 PostgreSQL管理器 点安装报**「操作系统版本获取失败或您的系统不在支持范围内」**，
+或选高版本报「您选择的版本不支持您的系统，您的系统支持如下版本：11」。
+根因在插件源码 `C:\BtSoft\panel\plugin\pgsql_manager\pgsql_manager_main.py`：
+
+```python
+# L535-557 get_system_version(): 读注册表 CurrentVersion 下的 ProductName + CurrentBuildNumber
+#   → 正则 r'Windows\s+Server\s+(\d+)' 取年份，异常时 return None
+# L568 硬编码白名单：
+info = {'2025':['11'],'2022':['11'],'2019':['11','12','13','14','15'],
+        '2016':['10','11','12','13','14','15'],'2012':['10','11','12']}
+# L569-570 解析出的年份不在 info 里 → 报「操作系统版本获取失败或您的系统不在支持范围内」
+# L571-572 选的版本不在 info[sys_ver] → 报「您选择的版本不支持您的系统…」
+# L575 下载源：{public.get_url()}/win/pgsql/postgresql-<ver>-windows-x64.exe
+```
+
+三个叠加原因，**都不是服务器配置问题**：
+
+| # | 原因 | 实证 |
+|---|---|---|
+| 1 | **白名单把 WS2022/WS2025 限死只能装 PG11** | winvm 实测 `ProductName=Windows Server 2025 Standard / build 26100` → 解析出 `2025` → 只允许 `['11']`；WS2022 同样只有 `['11']` |
+| 2 | **下载源只有 11.9，官方根本没备 16.x** | 实测 `https://download.bt.cn/win/pgsql/postgresql-11.9-windows-x64.exe` → **200, 205895136 字节**；`postgresql-16.9-…` 与 `16.4-…` → **404**。官方论坛（2026-2）也确认「暂时 windows 下没有再增加更高的版本」，Linux 侧已到 18 |
+| 3 | **「版本获取失败」是另一个独立分支** | `get_system_version()` 靠注册表 ProductName + 正则；`CurrentVersion=6.3` 这类异常取值或非 Server 产品名（如 Win10/11）→ 正则不匹配 → return None → 同样落进「不在支持范围内」这句报错。**WS2025 上 WMIC 已 MISSING**，靠 wmic 取版本的老脚本一律拿不到值 |
+
+补充：官方论坛 2024-12 有 `pgsqlModel.py has no attribute 'main'` 的报障（面板 8.2.0 + PG管理器 V2.0，
+WS2022/2025），属面板自身代码与插件版本不匹配的另一个坑，与白名单无关。
+
+**对本项目的意义**：应用 schema 用了 `UNIQUE NULLS DISTINCT`（PG15+ 特性），即使面板肯装 PG11 也跑不了
+alembic。WS2025 上的一切 PG 绕行（EDB 安装器 / 官方 binaries zip 预初始化 data）均已实证并**整体删除**——
+唯一正解 = Windows Server 2019（白名单放行 15.1），版本硬门槛在 bootstrap -Plan 第一步就拦截。
+
+### 10.2 部署后置步骤（2026-12-08）
+
+1. **fin_mt5_* 表族由 alembic 建**（真源 `financial-api/app/db/mt5_ddl.py`）：
+   `b8c9d0e1f2a5` 在加 `dashboard_visible` 前先幂等建表，`b5c6d7e8f9a0` 补建+校验。
+   全新库实测 `alembic upgrade head` 一次通过（10 张 `fin_mt5_%` 表与全部索引），
+   bootstrap 不再手工 init_tables.sql，也无需先部署桥。
+2. API 首次部署后，宝塔 Python 项目 `service.json` 的 shell 仍是占位命令；改为真实 uvicorn 命令时
+   **必须无 BOM UTF-8 写入**（见 §10.1 BOM 行），再经 schtasks 提权重启服务。
+3. `deploy.env` 的 `SEED_ON_DEPLOY` 为空且 `.env` 已存在时不会自动 seed；手工在 package 目录用 venv python
+   `-m app.db.seed`（注入 `SEED_ADMIN_PASSWORD`/`SEED_DEMO_PASSWORD`）补齐用户/配置/品种基础数据。

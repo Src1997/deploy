@@ -81,7 +81,7 @@ DEPLOY_CHANNEL = native | baota | docker | win | baota-win     # deploy.env.<tar
 | **native** | `channel/native/`（channel.sh + nginx.sh） | ✅ 冻结维护 | systemd + generate-nginx；A/B 应急；hybrid supervisor 探测 |
 | **docker** | `channel/docker/` | ⚠️ MVP | **定位（用户 2026-10-22 拍板）**：应用容器统一维护 + 宿主 nginx 收口路由 + PG/Redis 等基础设施宿主化——"需要别的包配合没问题"，宿主 nginx 是正式组成而非技术债。已试点 deepquant-backend 全绿；多容器/状态视图待验 |
 | **win** | `archive/deploy-win.ps1`（已归档，2026-11-25 退役） | ⚠️ 已退役（2026-11-25） | NSSM 托管形态随宝塔化改造退役；winvm 已迁 baota-win（NSSM 零残留） |
-| **baota-win** | `scripts/deploy-win-baota.ps1`（PowerShell 平行入口） | ✅ 现役（2026-11-25 落地） | winvm 192.168.31.200 唯一 Windows 通道：宝塔面板托管站点/反代/Redis/Python 项目（= 原生服务 python_site_<id>）+ PG 原生服务 postgresql-quant + MT5 桥 user-session（宝塔计划任务守护）；env=deploy.env.server-baota-win；前置校验走面板 API（config/get_config + site/get_site_info）；全栈终验 6 服务/6 端口全绿 |
+| **baota-win** | `scripts/deploy-win-baota.ps1`（PowerShell 平行入口） | ✅ 现役（2026-11-25 落地；2026-12-08 新机重验证） | Windows 全栈通道：宝塔面板托管站点/反代/Redis/Python 项目（= 原生服务 python_site_<id>）**+ PostgreSQL（2026-12-08 起归宝塔：EDB PG16 装在 C:\BtSoft\pgsql\16，面板 PG 管理器 version.pl 接管）** + MT5 桥 user-session（宝塔计划任务守护）；env=deploy.env.server-baota-win；前置校验走面板 API（config/get_config + site/get_site_info）；新机初始化 scripts\ops\bootstrap-winvm.ps1；★面板 8.x Go 后端（Server 2025）：API 密钥重装即变（bootstrap 自动回填）、建站走 site/add_site（title/domains）、Python 环境管理器全是 PyPy（venv 基座固定系统 CPython）、面板 Windows PG 仅 11.9（应用需 15+ 故用 EDB 16）；全栈终验 6 服务/6 端口全绿 |
 
 > **baota 可选生成式路由（d40862d，VM 预发）**：`BAOTA_NGINX_GENERATED=1` + `NGINX_LISTEN_PORT`
 > 时，frontend_prepare 跳过面板建站/反代（目标=TOML deploy_path），finalize/routing_sync 走

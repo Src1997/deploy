@@ -61,6 +61,7 @@ deploy/
       07-clone-source-data.sh # 源数据克隆
       08-cleanup-baota.sh     # 宝塔部署清场（通道切换/恢复初始状态；与 01 对位）
       sync-mt5.sh             # MT5 五表同步（C 服务器 cron）
+      bootstrap-winvm.ps1     # Windows 新机初始化（2026-12-08：站点/槽位/Python项目壳/面板原生PG15.1接管+密码对齐/自检；★OS 版本硬门槛：仅 2019/2016 放行）
       log-audit.sh / log-hygiene.sh / setup-wireguard.sh
       wsl-*.ps1 / wsl-autostart.sh
     tools/                 # 工具脚本（探针与生成器）
@@ -102,7 +103,10 @@ bash deploy.sh → core/ + kind/ + channel/ → 部署/回滚/状态/日志
 3. **`dist/` 是自包含的**：服务器上 `bash deploy.sh` 无需源码目录；dist 与 scripts/ **同构分层**（core/ kind/ channel/ tools/ ops/ assets/），入口 deploy.sh 在 dist 根。
 4. **分层模块只被 source，不直接执行**；依赖方向 = deploy.sh → core/ → kind/ → channel/。
 5. **`deploy.sh` 主文件 ≤ 500 行**：功能函数拆到分层模块，主文件只保留参数解析、交互菜单、主入口。
-6. **Shell 选择**：打包/构建用 Windows PowerShell；部署/测试/运维用 WSL Ubuntu Bash。
+6. **Shell 选择**：打包/构建用 Windows PowerShell；部署/测试/运维：baota-win 通道 =
+   PowerShell（目标机执行器 deploy-win-baota.ps1），Linux 通道脚本 = Bash。
+   本地回归用 **Git Bash**（WSL 已弃用 2026-12-08）：`PYTHON=/d/.../python.exe
+   bash tests/run-all.sh`（套件默认调 python3，须 PYTHON 覆盖指向 3.11+）。
 7. **部署通道隔离**：宝塔原生（BAOTA_MODE=1，python/java/前端三类）与旧链路（systemd+nginx）二选一；docker 与宝塔不共存，不做混合模式。
 8. **最小 diff**：每次改动聚焦一个关注点，不混合无关变更。
 9. **不主动 commit**：除非用户明确要求。

@@ -261,12 +261,77 @@ function Get-PyServiceName {
     return "$prefix$CompId"
 }
 
+# ══════════════════════════════════════════════════════════════════
+# 版本探测与适配器表（2026-12-08 需求对齐 R1：OS × 宝塔版本前置感知）
+# 探测基于「能力路由探针」而非版本字符串——同一适配器覆盖一族面板构建；
+# 矩阵外组合 → fail loud 停止部署，不做静默猜测。
+# 新面板版本进来：加一个 adapter 条目 + 能力探针分支即可。
+# ══════════════════════════════════════════════════════════════════
+
+function Get-TargetOsVersion {
+    # Windows Server 2019/2022/2025 → 年份；其他 → 'unknown'
+    try {
+        $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        if ([string]$cv.ProductName -match 'Windows\s+Server\s+(\d{4})') { return $Matches[1] }
+        return 'unknown'
+    } catch { return 'unknown' }
+}
+
+function Test-BtRoute([string]$Path) {
+    # 路由存在性探针：HTTP 404 = 不存在；412/500/200 = 存在
+    try {
+        Invoke-BtApi -Path $Path -Params @{ __probe__ = '1' } | Out-Null
+        return $true
+    } catch {
+        $resp = $_.Exception.Response
+        if ($resp) { return ([int]$resp.StatusCode -ne 404) }
+        return $false
+    }
+}
+
+$script:AdapterRegistry = @{
+    'modern-go' = @{
+        Desc         = '宝塔 8.x 新 Go 后端（Server 2022/2025 实证，2026-12 机）'
+        SiteAddRoute = 'site/add_site'     # 建站契约: title/domains/port/path（bootstrap 用）
+        PyEnvAllPypy = $true               # Python环境管理器全是 PyPy → venv 基座必须系统 CPython
+        PgStoreMax   = '11.9'              # 2022/2025 面板 PG 上限（2019 白名单可到 15.1）
+    }
+    'legacy-go' = @{
+        Desc         = '宝塔 8.5.2 旧 Go 后端（Server 2019/2022 实证，2025-11 机）'
+        SiteAddRoute = 'site/AddSite'      # 建站契约: webname json
+        PyEnvAllPypy = $false
+        PgStoreMax   = 'none'              # 8.5.2 旧面板未验证 PG 白名单口径
+    }
+}
+
+function Resolve-BtAdapter {
+    # 返回适配器 id；面板不可达返回 'unreachable'
+    try { $null = Invoke-BtApi -Path 'config/get_config' } catch { return 'unreachable' }
+    if (Test-BtRoute 'site/add_site') { return 'modern-go' }
+    if (Test-BtRoute 'site/AddSite') { return 'legacy-go' }
+    return 'unknown'
+}
+
 # ── 前置校验：面板 API 可达 + fin.local 站点 + python 项目登记 ──
 function Assert-BtPreflight {
     param([string[]]$CompIds = @())
     if ($SkipPreflight) { W-Warn "跳过宝塔前置校验 (-SkipPreflight)"; return $true }
     try {
-        W-Step "宝塔前置校验（面板 API / 站点 / Python 项目）"
+        W-Step "宝塔前置校验（OS/面板版本感知 + API / 站点 / Python 项目）"
+        # ── R1 版本感知（2026-12-08）：OS × 面板 → 适配器，矩阵外 fail loud ──
+        $osVer = Get-TargetOsVersion
+        W-Info "目标机 OS : Windows Server $osVer"
+        if ($osVer -notin @('2019', '2022', '2025')) { W-Warn "OS 版本 '$osVer' 不在已验证矩阵（2019/2022/2025），继续但风险自担" }
+        $adapterId = Resolve-BtAdapter
+        if ($adapterId -eq 'unreachable') { throw '面板 API 不可达（config/get_config 探测失败）' }
+        if (-not $script:AdapterRegistry.ContainsKey($adapterId)) {
+            W-Err "未识别的面板 API 形态（适配器表无 '$adapterId'）——停止部署，不做静默猜测"
+            W-Info "已支持适配器: $($script:AdapterRegistry.Keys -join ', ')"
+            W-Info "面板刚升级？先跑 scripts\ops\bootstrap-winvm.ps1 -Plan 核对能力路由，再为适配器表补条目"
+            return $false
+        }
+        $script:BtAdapter = $script:AdapterRegistry[$adapterId]
+        W-OK "面板适配器: $adapterId —— $($script:BtAdapter.Desc)"
         $null = Invoke-BtApi -Path 'config/get_config'
         W-OK "面板 API 可达: $($script:Cfg['BT_PANEL_URL'])"
 
@@ -291,8 +356,11 @@ function Assert-BtPreflight {
                 # ── D4：user-session 组件预检 ──
                 $pathsUs = Get-CompPaths $comp
                 $taskName = $id
-                $task = schtasks /query /tn $taskName 2>$null
-                if (-not $task) {
+                # ★PS5.1 + $ErrorActionPreference='Stop'：schtasks 查询不存在的任务会把
+                #   stderr 当 NativeCommandError 抛出（"系统找不到指定的文件"），
+                #   必须 try/catch 兜住，否则首次部署 user-session 组件必挂（2026-12-08 实证）
+                try { $task = schtasks /query /tn $taskName 2>&1 } catch { $task = $null }
+                if ($LASTEXITCODE -ne 0 -or -not $task) {
                     W-Warn "user-session 组件 $id：计划任务 '$taskName' 不存在（守护拉起链路断裂？首次部署属正常）"
                 } else {
                     W-OK "user-session 组件 $id：计划任务 '$taskName' 在位"
@@ -337,10 +405,53 @@ function Assert-BtPreflight {
             }
             W-OK "Python 项目就位: $id → 服务 $svc"
         }
+
+        # ── 状态门（2026-12-08：部署/升级前强制体检，防"带病部署"）──
+        # 1) 磁盘：剩余 < 2GB 直接拒绝（venv/pip/备份都可能写满盘）
+        $cDrive = Get-PSDrive C -ErrorAction SilentlyContinue
+        if ($cDrive -and ($cDrive.Free / 1GB) -lt 2) {
+            W-Err ("磁盘剩余 {0:N1} GB < 2GB —— 拒绝部署（先清理 backup/logs）" -f ($cDrive.Free / 1GB))
+            return $false
+        }
+        # 2) Python 基座 3.11+（tomllib 依赖；面板 PyPy 不算）
+        if ($script:WinPython) {
+            & $script:WinPython -c 'import tomllib' 2>$null
+            if ($LASTEXITCODE -ne 0) {
+                W-Err "系统 Python 非 3.11+（tomllib 不可用）——先修 env WIN_PYTHON 再部署"
+                return $false
+            }
+        }
+        # 3) PG 状态（python 组件都要写库/迁移）：服务 Running + 版本 15+
+        #    服务名/路径 env 驱动（2019 面板原生 = postgresql-x64-15 + pgsql\15）
+        $pyIds = @($CompIds | Where-Object { $script:CompMap[$_].kind -eq 'python' })
+        if ($pyIds) {
+            $pgSvcName = if ($script:Cfg['PG_SERVICE_NAME']) { $script:Cfg['PG_SERVICE_NAME'] } else { 'postgresql-x64-16' }
+            $pgRoot = if ($script:Cfg['PG_ROOT']) { ($script:Cfg['PG_ROOT'] -replace '/', '\') } else { 'C:\BtSoft\pgsql\16' }
+            $pgSvc = Get-Service $pgSvcName -ErrorAction SilentlyContinue
+            if (-not $pgSvc -or $pgSvc.Status -ne 'Running') {
+                W-Err "PG 服务 $pgSvcName 未运行 —— 迁移/写库必败，先修复 PG（bootstrap -Apply）"
+                return $false
+            }
+            $pv = & (Join-Path $pgRoot 'bin\psql.exe') -U postgres -h 127.0.0.1 -p 5432 -d postgres -tAc 'SELECT version();' 2>$null
+            if ($pv -notmatch 'PostgreSQL 1[5-9]') {
+                W-Err "PG 版本不满足（需 15+，实测: $($pv.Trim())）"
+                return $false
+            }
+            W-OK ("状态门：PG 运行中，{0}" -f ($pv.Trim()))
+        }
+        # 4) 当前已部署版本盘点（升级路径可见 from → 包内 VERSION）
+        foreach ($id in $CompIds) {
+            $paths = Get-CompPaths $script:CompMap[$id]
+            $vf = Join-Path $paths.PkgDir 'VERSION'
+            $cur = if (Test-Path $vf) { ((Get-Content $vf -Raw) -replace '\s+', ' ').Trim() } else { '（未部署）' }
+            W-Info "当前版本 $id : $cur"
+        }
         return $true
     } catch {
         W-Err "宝塔前置校验失败: $($_.Exception.Message)"
         W-Info "检查：面板服务 btPanel 运行？BT_PANEL_URL/BT_API_TOKEN 正确？API 密钥 limit_addr 含 127.0.0.1？"
+        W-Info "★重装面板后 API 密钥会变：读目标机 C:\BtSoft\panel\config\api.json 的 token 回填 env BT_API_TOKEN；"
+        W-Info "★或直接跑新机初始化 scripts\ops\bootstrap-winvm.ps1（自动读取并回填密钥）"
         return $false
     }
 }
@@ -772,11 +883,21 @@ function Enter-DeployLock {
             $script:LockStream = [System.IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
             return $true
         } catch {
-            W-Warn "部署锁被占用（另一个部署进行中），30s 后重试 ($($i+1)/2)..."
-            Start-Sleep -Seconds 30
+            # ★2026-12-08 防呆：区分"真并发"与"残留锁"——持有者进程仍存活=真并发等待；
+            #   无任何 deploy-win-baota 进程存活=上次部署崩溃留下的残留锁，自动清理重试
+            $holders = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -like '*deploy-win-baota*' -and $_.ProcessId -ne $PID }
+            if (-not $holders) {
+                W-Warn "部署锁被占用但无部署进程存活 → 判定残留锁，自动清理后重试 ($($i+1)/2)"
+                Remove-Item $lockPath -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Seconds 2
+            } else {
+                W-Warn "部署锁被占用（部署进行中 PID=$($holders.ProcessId -join ',')），30s 后重试 ($($i+1)/2)..."
+                Start-Sleep -Seconds 30
+            }
         }
     }
-    W-Err "部署锁获取失败: $lockPath（若确认无并发部署，手动删除该文件）"
+    W-Err "部署锁获取失败: $lockPath（持有者进程仍在运行，等它结束或手工处理）"
     return $false
 }
 function Exit-DeployLock {
@@ -873,8 +994,11 @@ function Invoke-FrontendDeploy {
     # baota-win：站点根目录即此 dist（fin.local root 指向 deploy_path），
     # nginx alias+try_files 对子路径 SPA 无需 Linux 侧的自引用 symlink（winvm 实证）。
     # 无 junction 是刻意的——junction 自引用会让 robocopy 备份/清理无限递归。
+    # ★审计日志目录自建（2026-12-07 新装机实测：uploads/ 不存在会 DirectoryNotFoundException）
+    $auditDir = Join-Path $script:ProjectBase 'uploads'
+    if (-not (Test-Path $auditDir)) { New-Item -ItemType Directory -Path $auditDir -Force | Out-Null }
     $auditLine = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | DEPLOY-OK | $Id | $($artifact.Name) | kind=frontend | channel=baota-win"
-    [System.IO.File]::AppendAllText((Join-Path (Join-Path $script:ProjectBase 'uploads') 'deploy.log'), $auditLine + "`n", $global:PS_UTF8_NO_BOM)
+    [System.IO.File]::AppendAllText((Join-Path $auditDir 'deploy.log'), $auditLine + "`n", $global:PS_UTF8_NO_BOM)
     W-OK "部署完成: $Id（文件数 $extracted）"
     return $true
 }
@@ -1119,10 +1243,17 @@ function Invoke-ComponentRollback {
     } else {
         $chosen = $baks[0]
     }
+    # ★2026-12-08 防呆：首次部署（PKG_DIR 原本为空/只有机器资产）产生的"空壳备份"
+    #   不含 VERSION——回滚到它等于清空代码（2026-12-08 桥部署实测踩坑）。此处阻止。
+    $comp2 = $script:CompMap[$Id]
+    if ($comp2.kind -eq 'python' -and -not (Test-Path (Join-Path $chosen.FullName 'VERSION'))) {
+        W-Err "备份 $($chosen.Name) 是空壳（无 VERSION，首次部署前状态）——回滚将清空代码，已阻止"
+        W-Info "如确要回到空状态请手工处理；正常请改用其它备份或直接重新部署"
+        return $false
+    }
     W-Step "回滚 $Id → $($chosen.Name)"
 
     # 停服（形态自适应）→ 还原内容（排除 .venv 保留现有环境）→ 重启
-    $comp2 = $script:CompMap[$Id]
     $hosting = if ($comp2.process.hosting) { [string]$comp2.process.hosting } else { 'service' }
     if ($hosting -eq 'user-session') {
         Stop-UserSessionProc -Svc $Id -PkgDir $paths.PkgDir | Out-Null
@@ -1159,8 +1290,10 @@ function Invoke-ComponentRollback {
     }
 
     if (-not $NoRestart) { channel_python_restart -Id $Id | Out-Null }
+    $auditDir0 = Join-Path $script:ProjectBase 'uploads'
+    if (-not (Test-Path $auditDir0)) { New-Item -ItemType Directory -Path $auditDir0 -Force | Out-Null }
     $auditLine = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | ROLLBACK | $Id | backup=$($chosen.Name) | channel=baota-win"
-    [System.IO.File]::AppendAllText((Join-Path (Join-Path $script:ProjectBase 'uploads') 'deploy.log'), $auditLine + "`n", $global:PS_UTF8_NO_BOM)
+    [System.IO.File]::AppendAllText((Join-Path $auditDir0 'deploy.log'), $auditLine + "`n", $global:PS_UTF8_NO_BOM)
     W-OK "回滚完成: $Id → $($chosen.Name)"
     return $true
 }
