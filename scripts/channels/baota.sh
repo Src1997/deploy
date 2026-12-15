@@ -77,10 +77,23 @@ baota_restart_python() {
     if [ "$restarted" != "1" ]; then
         case "$out" in
             *制作中*|*请勿操作*)
-                # ★新建项目首次启动前面板要异步准备环境，B 机实测可超 60s → 窗口 5 分钟
-                for attempt in $(seq 1 30); do
+                # ★新建项目首次启动前面板异步准备环境（pip 装 daphne/gunicorn 等），
+                #   冷 venv + 慢镜像可超 5 分钟；且面板在环境就绪后会【自行拉起】
+                #   项目，此时 RestartProject 仍报「制作中」但目标其实已达成。
+                #   实测 2026-12-14 新 VM：死等 RestartProject 成功会误判失败——
+                #   daphne 装完后面板已自动起 gunicorn、/api/health healthy。
+                #   修法：等待期内每轮同时探测 python-status(run=true) + 端口监听，
+                #   已就绪即视为成功，不再强求 RestartProject 返回成功。
+                #   窗口放宽到 10 分钟（60×10s）。
+                for attempt in $(seq 1 60); do
                     sleep 10
-                    log "面板环境制作中，等待重试 (${attempt}/30): $name"
+                    log "面板环境制作中，等待重试 (${attempt}/60): $name"
+                    pstat=$(baota_cli python-status "$name" 2>/dev/null || echo "")
+                    if echo "$pstat" | grep -q '"run": *true' \
+                       && { [ -z "$port" ] || ss -ltn 2>/dev/null | grep -qE "(127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]|\*):${port} "; }; then
+                        log "面板环境制作已完成并自行拉起项目: $name（不再重复 RestartProject）"
+                        restarted=1; break
+                    fi
                     if out=$(baota_cli restart-python "$name" 2>&1); then
                         restarted=1; break
                     fi
@@ -88,7 +101,7 @@ baota_restart_python() {
                         err "宝塔 Python 项目重启失败: $name"; err "  $out"; return 1 ;;
                     esac
                 done
-                [ "$restarted" != "1" ] && { err "等待 60s 后仍『环境安装制作中』: $name"; return 1; }
+                [ "$restarted" != "1" ] && { err "等待 600s 后仍『环境安装制作中』: $name"; return 1; }
                 ;;
             *)
                 err "宝塔 Python 项目重启失败: $name"

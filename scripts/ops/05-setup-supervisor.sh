@@ -59,8 +59,16 @@ for arg in "$@"; do
         --target=*) TARGET="${arg#--target=}" ;;
     esac
 done
-_ENV_FILE="$(cd "$(dirname "$0")/../.." && pwd)/deploy.env.${TARGET}"
-if [ -f "$_ENV_FILE" ]; then
+# 兼容两种布局：dist/ops/（env 在 ../ 即 dist 根）与 scripts/ops/（env 在 ../../ 即仓库根）
+_ENV_FILE=""
+for _cand in \
+    "${DEPLOY_ENV_FILE:-}" \
+    "$(cd "$(dirname "$0")/.." && pwd)/deploy.env.${TARGET}" \
+    "$(cd "$(dirname "$0")/../.." && pwd)/deploy.env.${TARGET}" \
+    "$(pwd)/deploy.env.${TARGET}"; do
+    [ -n "$_cand" ] && [ -f "$_cand" ] && { _ENV_FILE="$_cand"; break; }
+done
+if [ -n "$_ENV_FILE" ] && [ -f "$_ENV_FILE" ]; then
     # Windows 工作区来的文件常带 CRLF，\r 会粘到变量值上 —— source 前剥离
     tr -d '\r' < "$_ENV_FILE" > /tmp/_deploy_env.$$
     set -a; . /tmp/_deploy_env.$$; set +a; rm -f /tmp/_deploy_env.$$

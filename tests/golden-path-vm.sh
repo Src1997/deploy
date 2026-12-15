@@ -45,10 +45,14 @@ hr()   { echo "─────────────────────�
 
 # ── 定位 dist（黄金链路必须在 dist 根跑）──
 DIST=""
+# 通道目录在 kind×channel 重构后为 channels/（复数）；兼容旧的 channel/（单数）
+CHAN_DIR=""
 for c in "$(pwd)" "$(pwd)/dist" "/www/wwwroot/project/uploads/dist"; do
-    [ -f "$c/deploy.sh" ] && [ -d "$c/channel" ] && DIST="$c" && break
+    for cd in channels channel; do
+        if [ -f "$c/deploy.sh" ] && [ -d "$c/$cd" ]; then DIST="$c"; CHAN_DIR="$cd"; break 2; fi
+    done
 done
-[ -z "$DIST" ] && { bad "找不到分层 dist（需含 deploy.sh + channel/）"; exit 1; }
+[ -z "$DIST" ] && { bad "找不到分层 dist（需含 deploy.sh + channels/ 或 channel/）"; exit 1; }
 log "dist: $DIST"
 
 # ── 加载面板配置 ──
@@ -57,12 +61,21 @@ ENV_FILE="$DIST/deploy.env.vm"
 tr -d '\r' < "$ENV_FILE" > /tmp/_gp_env.$$
 set -a; . /tmp/_gp_env.$$; set +a; rm -f /tmp/_gp_env.$$
 export BAOTA_PANEL_URL BAOTA_API_KEY
-BCMD="${BAOTA_PYTHON:-/www/server/panel/pyenv/bin/python3} $DIST/channel/baota_api.py"
+# 客户端文件名：新版 baota-api.py（连字符），兼容旧 baota_api.py（下划线）
+API_CLI="$DIST/$CHAN_DIR/baota-api.py"
+[ -f "$API_CLI" ] || API_CLI="$DIST/$CHAN_DIR/baota_api.py"
+BPY="${BAOTA_PYTHON:-/www/server/panel/pyenv/bin/python3}"
+# 命令前缀（不含外层引号）：bash -c 内直接展开为 "<python> <cli>"
+BCMD="$BPY $API_CLI"
 
 # ── 目标（deepquant 场景钉死；换项目改这里）──
 SITE="deepquant.vmtest"
 PYPROJ="deepquant-backend"
-WEB_PORT="${DEEPQUANT_WEB_PORT:-80}"
+# 端口：生成器模式（BAOTA_NGINX_GENERATED=1）监听 NGINX_LISTEN_PORT（如 8081），
+# 面板站点模式监听 80。前端入口：生成器模式在 /quant/，面板站点模式在 /。
+WEB_PORT="${DEEPQUANT_WEB_PORT:-${NGINX_LISTEN_PORT:-80}}"
+FRONT_PATH="${DEEPQUANT_FRONT_PATH:-/quant/}"
+API_PREFIX="${DEEPQUANT_API_PREFIX:-/quant/api}"
 API_PORT="5000"
 MCP_PORT="7800"
 COMPONENTS="deepquant-web,deepquant-backend"
@@ -112,15 +125,21 @@ fi
 step "3/3 全链路断言"
 
 # A. 面板记录
-assert "面板站点存在: $SITE" 3 bash -c "\"$BCMD\" list-sites | grep -q '$SITE'"
-assert "面板 Python 项目存在: $PYPROJ" 3 bash -c "\"$BCMD\" list-python-projects | grep -q '^$PYPROJ '"
-assert "Python 项目运行中 (run=true)" 3 bash -c "\"$BCMD\" python-status $PYPROJ | grep -q '\"run\": true'"
+# 生成器模式（BAOTA_NGINX_GENERATED=1）路由统一在 default.conf，不建面板站点，
+# 故不检查站点对象；面板站点模式才断言站点存在。
+if [ "${BAOTA_NGINX_GENERATED:-0}" = "1" ]; then
+    ok "  生成器模式：跳过面板站点断言（路由在 default.conf）"
+else
+    assert "面板站点存在: $SITE" 3 bash -c "$BCMD list-sites | grep -q '$SITE'"
+fi
+assert "面板 Python 项目存在: $PYPROJ" 3 bash -c "$BCMD list-python-projects | grep -q '$PYPROJ'"
+assert "Python 项目运行中 (run=true)" 3 bash -c "$BCMD python-status $PYPROJ | grep -q '\"run\": true'"
 
 # B. 前端
-assert "前端 HTTP 200 (port $WEB_PORT)" 5 bash -c "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$WEB_PORT/ | grep -q 200"
+assert "前端 HTTP 200 (port $WEB_PORT, path $FRONT_PATH)" 5 bash -c "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$WEB_PORT$FRONT_PATH | grep -q 200"
 
 # C. 反代
-assert "/api/ 反代 → healthy" 5 bash -c "curl -s http://127.0.0.1:$WEB_PORT/api/health | grep -q '\"status\":\"healthy\"'"
+assert "$API_PREFIX/health 反代 → healthy" 5 bash -c "curl -s http://127.0.0.1:$WEB_PORT$API_PREFIX/health | grep -q '\"status\":\"healthy\"'"
 
 # D. 后端直连
 assert "后端直连 :$API_PORT healthy" 5 bash -c "curl -s http://127.0.0.1:$API_PORT/api/health | grep -q '\"status\":\"healthy\"'"

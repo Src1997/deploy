@@ -157,6 +157,12 @@ for svc in nginx apache2 httpd redis-server mysql mariadb; do
             && grep -q '/www/server' "/etc/init.d/$svc" 2>/dev/null; then
             continue
         fi
+        # 宝塔 13.x 新版直接把真实 unit 写到 /etc/systemd/system/<svc>.service
+        # （不再走 sysv-generator），但 ExecStart/PIDFile 仍指向 /www/server。
+        # 这种也是宝塔自己的服务，不是系统残留，不应判为冲突。
+        if [ -f "$unit_path" ] && grep -q '/www/server' "$unit_path" 2>/dev/null; then
+            continue
+        fi
         if [[ "$unit_path" != /www/* ]]; then
             err "系统服务 $svc 仍在运行 ($unit_path)，会与宝塔抢端口"
             echo "  请执行: bash $(dirname "$0")/lib-clear-conflicts.sh"
