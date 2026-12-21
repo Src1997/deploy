@@ -62,13 +62,24 @@ Step "同步 assets/*.env.example → $RemoteDeployRoot/configs"
 # 全新机器可能只有 scripts/dist，没有 configs；tar 不会自动创建抽取目标根目录。
 ssh $SshHost "if not exist $RemoteDeployRoot/configs mkdir $RemoteDeployRoot/configs"
 if ($LASTEXITCODE -ne 0) { throw "远端 configs 目录创建失败: $RemoteDeployRoot/configs" }
-tar -czf $tmpTar -C (Join-Path $DeployDir 'assets') .
-if ($LASTEXITCODE -ne 0) { throw '本地打包失败（assets）' }
-scp -q $tmpTar "${SshHost}:$RemoteDeployRoot/.sync-assets.tgz"
-if ($LASTEXITCODE -ne 0) { throw 'env 模板传输失败' }
-ssh $SshHost "tar -xzf $RemoteDeployRoot/.sync-assets.tgz -C $RemoteDeployRoot/configs && del /f /q $remoteWinRoot\.sync-assets.tgz"
-Ok 'env 模板已同步'
-Remove-Item $tmpTar -ErrorAction SilentlyContinue
+# 只同步顶层 env 模板：assets/win 下有 ~1.1GB 安装包与一次性诊断归档
+# （.gitignore 规定大安装包走独立 scp 投放到目标机 assets/win，不随部署通道同步），
+# 整目录 tar 会让每次部署白传 1GB+（2026-12-21 工具箱梳理）。
+$assetsStage = Join-Path $env:TEMP ("deploy-assets-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $assetsStage -Force | Out-Null
+try {
+    Copy-Item (Join-Path $DeployDir 'assets\*.env.example') $assetsStage
+    tar -czf $tmpTar -C $assetsStage .
+    if ($LASTEXITCODE -ne 0) { throw '本地打包失败（env 模板）' }
+    scp -q $tmpTar "${SshHost}:$RemoteDeployRoot/.sync-assets.tgz"
+    if ($LASTEXITCODE -ne 0) { throw 'env 模板传输失败' }
+    ssh $SshHost "tar -xzf $RemoteDeployRoot/.sync-assets.tgz -C $RemoteDeployRoot/configs && del /f /q $remoteWinRoot\.sync-assets.tgz"
+    if ($LASTEXITCODE -ne 0) { throw 'env 模板远端解包失败' }
+    Ok 'env 模板已同步'
+} finally {
+    Remove-Item $assetsStage -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $tmpTar -ErrorAction SilentlyContinue
+}
 
 # ── 2. 打包（除非 -SkipPack）──
 if (-not $SkipPack) {

@@ -38,3 +38,9 @@ assets/win/*.exe
 # 含明文凭据的初始化脚本 + 一次性诊断归档（diag*/pg-extract，严禁入库）
 assets/win/final-pg-redis.ps1
 assets/win/archive-*/
+
+# 受控密钥/凭据备份目录（本地手工留存的明文 env 备份等，永不提交）
+secure/
+
+# deploy.env 的连字符时间戳备份（如 deploy.env.serverA-win.bak-dqauth-20261215-172327）
+deploy.env.*.bak-*
