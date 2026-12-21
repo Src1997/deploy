@@ -882,13 +882,61 @@ function channel_python_restart {
     # worker 守护（幂等：进程存活则 no-op），消除该 degraded 窗口。
     $workerGuard = Join-Path $ScriptsDir 'win-worker-guard.ps1'
     if (Test-Path $workerGuard) {
+        # 2026-12-21 事故修复：禁止在 ssh 部署会话内用
+        #   & powershell -File $workerGuard | Out-Null
+        # 同步调用——guard 用 Start-Process 拉起的长命 arq 会继承当前 stdout/stderr
+        # 管道句柄，部署器永久阻塞在管道 EOF 等待（实测 17min CPU 0、远端脚本不返回、
+        # 审计行不写）；且 worker 挂在 ssh 登录会话作业上，会话进程被清理时连带死亡。
+        # 正确触发通道（均已在 serverA-win 实测）：
+        #   1) 计划任务 financial-workers-guard（Task Scheduler 托管，会话隔离，
+        #      与 win-worker-guard.ps1 头部"Always trigger via schtasks"约定一致）；
+        #   2) 任务缺失时幂等注册（SYSTEM/每 5 分钟，免密）；
+        #   3) 注册失败再用 WMI Win32_Process.Create 在 session 0 分离启动兜底。
         try {
             # w4（2026-11-27）：守护带部署窗口豁免（90s 内有包文件写入则跳过）。
             # 收尾触发时包复制已完成，写入 nowait 标记让守护本轮豁免 mtime 检查
             # （守护脚本消费后即删除），否则刚解压完的包会被误判为 mid-deploy。
             New-Item -ItemType File -Path (Join-Path $ScriptsDir 'worker-guard.nowait') -Force | Out-Null
-            & powershell -NoProfile -ExecutionPolicy Bypass -File $workerGuard | Out-Null
-            W-Info "worker 守护已触发（arq/streaming 存活检查 + 按需拉起，本轮豁免部署窗口检查）"
+
+            $guardTaskName = 'financial-workers-guard'
+            $taskExists = $false
+            try {
+                $null = & schtasks.exe /query /tn $guardTaskName 2>&1
+                if ($LASTEXITCODE -eq 0) { $taskExists = $true }
+            } catch { $taskExists = $false }
+
+            if (-not $taskExists) {
+                # schtasks /tr 内嵌引号需用 \" 转义；标准部署路径无空格时不加引号。
+                $guardFileArg = if ($workerGuard -match '\s') { '\"' + $workerGuard + '\"' } else { $workerGuard }
+                $guardTaskRun = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guardFileArg"
+                & schtasks.exe /create /tn $guardTaskName /tr $guardTaskRun /sc minute /mo 5 /ru SYSTEM /f 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $taskExists = $true
+                    W-Info "已注册 worker 守护计划任务 $guardTaskName（SYSTEM，每 5 分钟）"
+                } else {
+                    W-Warn "worker 守护计划任务注册失败（改用 WMI 分离启动兜底，不影响部署）"
+                }
+            }
+
+            if ($taskExists) {
+                & schtasks.exe /run /tn $guardTaskName 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    W-Info "worker 守护已通过计划任务 $guardTaskName 触发（arq/streaming 存活检查 + 按需拉起）"
+                } else {
+                    W-Warn "worker 守护计划任务触发失败（不影响部署）"
+                }
+            } else {
+                $wmiCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $workerGuard + '"'
+                $wmi = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                    CommandLine      = $wmiCmd
+                    CurrentDirectory = $ScriptsDir
+                }
+                if ($wmi.ReturnValue -eq 0) {
+                    W-Info "worker 守护已通过 WMI 分离触发（pid=$($wmi.ProcessId)，独立于 ssh 会话）"
+                } else {
+                    W-Warn "worker 守护 WMI 分离启动返回码 $($wmi.ReturnValue)（不影响部署）"
+                }
+            }
         } catch {
             W-Warn "worker 守护触发失败（不影响部署）: $($_.Exception.Message)"
         }
