@@ -52,13 +52,18 @@ for bp in /www/server/nginx/sbin /www/server/pgsql/bin /www/server/redis/src; do
 done
 
 # -- Load deploy.env（MCP_AGENT_TOKEN 等渲染变量从这里来）--
-# 用法: bash 05-setup-supervisor.sh --target=server-a 或环境变量 DEPLOY_TARGET
-TARGET="${DEPLOY_TARGET:-server-a}"
+# 用法: bash 05-setup-supervisor.sh --target=server-b|server-c 或环境变量 DEPLOY_TARGET
+# 注：server-a 别名已于 2026-12-23 移除；当前服务器 A 为 Windows 生产 serverA-win，不走本脚本
+TARGET="${DEPLOY_TARGET:-server-b}"
 for arg in "$@"; do
     case "$arg" in
         --target=*) TARGET="${arg#--target=}" ;;
     esac
 done
+if [ "$TARGET" = "server-a" ]; then
+    echo "[ERR] target server-a removed (2026-12-23): use --target=server-b or --target=server-c" >&2
+    exit 1
+fi
 # 兼容两种布局：dist/ops/（env 在 ../ 即 dist 根）与 scripts/ops/（env 在 ../../ 即仓库根）
 _ENV_FILE=""
 for _cand in \

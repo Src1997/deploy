@@ -2,13 +2,13 @@
 # setup-wireguard.sh — 单机侧 WireGuard 隧道配置（幂等）
 #
 # 在「每台」参与隧道的服务器上各跑一次。先生成对端公钥再配本机：
-#   机器1: bash setup-wireguard.sh --name a --tunnel-ip 10.10.0.1/24 \
+#   机器1: bash setup-wireguard.sh --name b --tunnel-ip 10.10.0.2/24 \
+#            --peer-name c --peer-public-key <C公钥> \
+#            --peer-tunnel-ip 10.10.0.3 --peer-endpoint 177.4.41.137:51820 \
+#            --allow-ports 6379,5432
+#   机器2: bash setup-wireguard.sh --name c --tunnel-ip 10.10.0.3/24 \
 #            --peer-name b --peer-public-key <B公钥> \
 #            --peer-tunnel-ip 10.10.0.2 --peer-endpoint 103.100.211.12:51820 \
-#            --allow-ports 6379,5432
-#   机器2: bash setup-wireguard.sh --name b --tunnel-ip 10.10.0.2/24 \
-#            --peer-name a --peer-public-key <A公钥> \
-#            --peer-tunnel-ip 10.10.0.1 --peer-endpoint 121.41.44.216:51820 \
 #            --allow-ports 6379,5432
 #
 # 特性：

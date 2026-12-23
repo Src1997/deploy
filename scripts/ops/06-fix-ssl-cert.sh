@@ -2,7 +2,8 @@
 # ═══════════════════════════════════════════════════════════════
 # 06-fix-ssl-cert.sh — SSL 证书签发 / 自动续签（acme.sh + webroot 验证）
 #
-# 适用：服务器 A（zhuochou.xyz）/ 服务器 B（deepquant.club）/ 服务器 C（zhouchou.net，见下方★注）
+# 适用：服务器 B（deepquant.club）/ 服务器 C（zhouchou.net，见下方★注）
+# 注：原服务器 A（zhuochou.xyz / 121.41.44.216）为历史测试机，serverA 别名已于 2026-12-23 移除，勿再签发
 # 用法（在目标服务器上执行，按需覆盖变量）：
 #   DOMAIN=deepquant.club \
 #   EXTRA_DOMAINS="www.deepquant.club mail.deepquant.club" \

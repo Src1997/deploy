@@ -161,7 +161,7 @@ function Copy-DeployAssets {
     }
 
     # Clean stale Windows-only files and extra deploy.env.* from previous runs.
-    # pack.ps1 and _ps-common.ps1 are Windows-only; deploy.env.server-a/server-b/etc.
+    # pack.ps1 and _ps-common.ps1 are Windows-only; deploy.env.server-b/server-c/etc.
     # should not linger in dist/ when targeting a different environment.
     $staleFiles = @(
         (Join-Path $DistDir 'pack.ps1')
@@ -346,7 +346,7 @@ function Show-Summary([string[]]$built) {
     if ($Upload) {
         Invoke-Upload -DistDir $DistDir -Target $Target
     } else {
-        Write-Host "    scp -r $DistDir serverA:/www/wwwroot/project/uploads/" -ForegroundColor Cyan
+        Write-Host "    scp -r $DistDir <ssh-alias>:/www/wwwroot/project/uploads/  # Linux: serverB / serverC；Windows A 机走 pack.ps1 + deploy-to-winvm.ps1" -ForegroundColor Cyan
         Write-Host "    cd /www/wwwroot/project/uploads/dist && bash deploy.sh" -ForegroundColor Cyan
     }
     Write-Host ""
@@ -372,25 +372,21 @@ function Invoke-Upload {
     }
 
     # Try to find SSH host alias from known targets
-    # VM target uses 'vm' SSH alias; server-a uses 'serverA'; server-b uses 'serverB'
+    # VM target uses 'vm' SSH alias; Linux targets use 'serverB' / 'serverC'.
+    # server-a / serverA 别名已于 2026-12-23 移除；Windows A 机走 pack.ps1 + deploy-to-winvm.ps1
     $targetName = if ($Target) { $Target } elseif ($env:DEPLOY_TARGET) { $env:DEPLOY_TARGET } else { '' }
     switch ($targetName) {
         'vm'       { $sshHost = 'vm' }
-        'server-a' { $sshHost = 'serverA' }
         'server-b' { $sshHost = 'serverB' }
+        'server-c' { $sshHost = 'serverC' }
+        'server-a' {
+            W-Err "目标 server-a（历史测试机 121.41.44.216）的 serverA 别名已移除；当前服务器 A 为 Windows 生产 serverA-win，请改用 pack.ps1 + deploy-to-winvm.ps1"
+            exit 1
+        }
         default    {
-            # Try reading PROJECT_BASE from env file to infer host
-            if (Test-Path $envFile) {
-                $lines = Get-Content $envFile
-                $baseLine = $lines | Where-Object { $_ -match '^PROJECT_BASE=' } | Select-Object -First 1
-                if ($baseLine -match '=/www/wwwroot') {
-                    # Default to serverA if not VM
-                    $sshHost = 'serverA'
-                }
-            }
             if (-not $sshHost) {
                 W-Warn "Cannot determine SSH host for target '$targetName'."
-                $sshHost = Read-Host "  Enter SSH host alias (e.g. vm, serverA, serverB, or user@ip)"
+                $sshHost = Read-Host "  Enter SSH host alias (e.g. vm, serverB, serverC, or user@ip)"
             }
         }
     }
@@ -542,7 +538,7 @@ if ($ScriptsOnly) {
         Invoke-Upload -DistDir $DistDir -Target $Target
     } else {
         Write-Host "  Upload & deploy:" -ForegroundColor White
-        Write-Host "    scp -r $DistDir serverA:/www/wwwroot/project/uploads/" -ForegroundColor Cyan
+        Write-Host "    scp -r $DistDir <ssh-alias>:/www/wwwroot/project/uploads/  # Linux: serverB / serverC；Windows A 机走 pack.ps1 + deploy-to-winvm.ps1" -ForegroundColor Cyan
         Write-Host "    cd /www/wwwroot/project/uploads/dist && bash deploy.sh" -ForegroundColor Cyan
     }
     Write-Host ""

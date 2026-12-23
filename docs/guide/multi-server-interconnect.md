@@ -24,20 +24,20 @@
 各机跑一次 `scripts/tools/setup-wireguard.sh`（幂等，装包/密钥/配置/自启/ufw 全包）：
 
 ```bash
-# 机器1（例：server-a，隧道 10.10.0.1）
-bash scripts/tools/setup-wireguard.sh --name a --tunnel-ip 10.10.0.1/24 \
+# 机器1（例：server-b，隧道 10.10.0.2）
+bash scripts/tools/setup-wireguard.sh --name b --tunnel-ip 10.10.0.2/24 \
+  --peer-name c --peer-public-key <C公钥> \
+  --peer-tunnel-ip 10.10.0.3 --peer-endpoint 177.4.41.137:51820 \
+  --allow-ports 6379,5432
+
+# 机器2（例：server-c，隧道 10.10.0.3）
+bash scripts/tools/setup-wireguard.sh --name c --tunnel-ip 10.10.0.3/24 \
   --peer-name b --peer-public-key <B公钥> \
   --peer-tunnel-ip 10.10.0.2 --peer-endpoint 103.100.211.12:51820 \
   --allow-ports 6379,5432
-
-# 机器2（例：server-b，隧道 10.10.0.2）
-bash scripts/tools/setup-wireguard.sh --name b --tunnel-ip 10.10.0.2/24 \
-  --peer-name a --peer-public-key <A公钥> \
-  --peer-tunnel-ip 10.10.0.1 --peer-endpoint 121.41.44.216:51820 \
-  --allow-ports 6379,5432
 ```
 
-当前对等关系与公钥：`configs/wireguard/peers.md`。
+当前对等关系与公钥：`assets/wireguard/peers.md`。历史测试机 `121.41.44.216`（原 `10.10.0.1`，`serverA` 别名已于 2026-12-23 移除）不再作为示例或现役对端。
 
 ### 已踩过的坑（照此避雷）
 
@@ -49,7 +49,7 @@ bash scripts/tools/setup-wireguard.sh --name b --tunnel-ip 10.10.0.2/24 \
    `su - postgres -c '/www/server/pgsql/bin/pg_ctl reload -D /data/postgresql/data'`。
 4. **改 .env 后必须重启全部四个服务**（api/crawler/worker/streaming）——只重启 api
    会让其他进程带着旧地址跑，表现为间歇性 Redis 超时（2026-10-15 实测）。
-5. **A 的 1C2G 跑 wg 零感**：内核态转发，不用顾虑资源。
+5. **历史 A 测试机（121.41.44.216，1C2G）跑 wg 零感**：内核态转发，不用顾虑资源；2026-12-23 起 `serverA` 别名已移除，现役 A 机为 Windows 生产 `serverA-win`（未接入本 WG 拓扑）。
 
 ## postgres_fdw 外部表（跨库只读）
 

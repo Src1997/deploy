@@ -21,7 +21,7 @@ fi
 #
 # 选项：
 #   --ip=SERVER_IP      设置服务器 IP（更新 CORS）
-#   --target=server-a   指定环境配置（加载 deploy.env.server-a）
+#   --target=server-b   指定环境配置（加载 deploy.env.server-b；另支持 server-c、vm）
 #   --no-restart        部署但不重启服务
 #   --rollback          交互选择备份回滚（可单项目 / 多选 / all）
 #   --rollback=TS|latest 回滚到指定时间戳，或各项目最新备份
@@ -220,7 +220,7 @@ show_help() {
     --history[=N]       查看部署历史（deploy.log 尾部 N 条，默认 50）
     --lines=N           日志行数（默认 50，0=实时跟踪）
     --logs=error        只看 ERROR 级别日志
-    --target=<name>     使用 deploy.env.<name> 配置（如 server-a、server-b、server-c、vm）
+    --target=<name>     使用 deploy.env.<name> 配置（如 server-b、server-c、vm；server-a 已移除）
     --channel=<name>    覆盖部署通道（native | baota | docker；优先级高于 deploy.env）
     --nginx             部署后自动配置 Nginx（拷贝配置并 reload）
     --nginx --dynamic   动态生成 Nginx 配置（从 TOML 配置生成 location 块）
@@ -248,7 +248,7 @@ show_help() {
     bash deploy.sh <comp1>,<comp2> --yes
     bash deploy.sh all --yes --ip=<SERVER_IP>
     bash deploy.sh <component> --rollback=latest --yes
-    bash deploy.sh all --yes --target=<server-a|server-b|server-c|vm> --ip=<SERVER_IP>
+    bash deploy.sh all --yes --target=<server-b|server-c|vm> --ip=<SERVER_IP>
 HELP
 }
 

@@ -5,9 +5,10 @@
 # Env file sets (selected by DEPLOY_TARGET env var):
 #   DEPLOY_TARGET unset     -> deploy.env           (local)
 #   DEPLOY_TARGET=vm        -> deploy.env.vm        (virtual machine)
-#   DEPLOY_TARGET=server-a  -> deploy.env.server-a  (server A)
 #   DEPLOY_TARGET=server-b  -> deploy.env.server-b  (server B)
 #   DEPLOY_TARGET=server-c  -> deploy.env.server-c  (server C, 2026-10-16 接入)
+#   注：server-a 别名已于 2026-12-23 移除；当前服务器 A 为 Windows 生产 serverA-win，
+#       走 pack.ps1 + deploy-to-winvm.ps1，不使用本 Linux 部署脚本
 #   其他任意值              -> deploy.env.<target>   (custom target)
 #
 # Or specify path directly via DEPLOY_ENV_FILE (highest priority):
@@ -31,7 +32,9 @@ load_deploy_env() {
     # Determine env file suffix based on DEPLOY_TARGET
     local suffix=""
     case "${DEPLOY_TARGET:-}" in
-        server-a) suffix=".server-a" ;;
+        server-a)
+            echo -e "\033[31m[ERR]\033[0m DEPLOY_TARGET=server-a removed (2026-12-23): 121.41.44.216 is a historical test machine; current server A is Windows serverA-win (204.12.234.50)" >&2
+            return 1 ;;
         server-b) suffix=".server-b" ;;
         "")       suffix="" ;;
         *)        suffix=".$DEPLOY_TARGET" ;;  # custom target
@@ -94,7 +97,7 @@ require_deploy_secrets() {
     fi
     if [ "$missing" -ne 0 ]; then
         echo -e "\033[33m[!]\033[0m Alternatively: export DEPLOY_ENV_FILE=/path/to/deploy.env" >&2
-        echo -e "\033[33m[!]\033[0m Or: export DEPLOY_TARGET=server-a  # load deploy.env.server-a" >&2
+        echo -e "\033[33m[!]\033[0m Or: export DEPLOY_TARGET=server-b  # load deploy.env.server-b" >&2
         [ -n "${DEPLOY_ENV_LOADED:-}" ] && echo -e "\033[33m[!]\033[0m Currently loaded: $DEPLOY_ENV_LOADED (but password is still placeholder)" >&2
         return 1
     fi

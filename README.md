@@ -115,7 +115,7 @@ pack.ps1 (打包)        deploy.sh (部署)
 | **ea-lab** | 🚫 已退场（2026-11-20，B3 大屏迁入 financial 后停用）：大屏能力由 financial 承接（financial-api `ea_dashboard` 域 + financial-web `/ea-dashboard`，数据源 fin_mt5_*）；不再接入 deploy 体系。原部署=外部服务器 103.210.236.54（`python run-prod.py` 用户会话 + Apache :8888 反代），退场操作手册见 `financial/docs/plans/ea-lab-api退场操作手册-2026-11-20.md` | 代码留底 `D:\Workspace\backup\ea-lab-pre-migration-20261120` |
 
 > 目标：工作区内任意项目任意组合一键部署。新增项目只需 `project-configs/<name>/project.toml`，无需改脚本。
-> 多服务器目标：`--target=server-a|server-b|server-c`（环境文件 `deploy.env.server-*`，含密码已 gitignore）。
+> 多服务器目标：`--target=server-b|server-c`（环境文件 `deploy.env.server-*`，含密码已 gitignore）。Windows 生产 A 机（`serverA-win` / 204.12.234.50）走 `scripts/pack.ps1` + `scripts/deploy-to-winvm.ps1`，不走本 Linux 部署脚本。
 
 ### 文件结构
 
@@ -328,7 +328,7 @@ PROJECT_BASE env    >  TOML projectBase    >  /www/wwwroot/project
 | `deploy.env.example` | 本地/虚拟机（模板） | http（IP 部署） | 无 |
 | `deploy.env.server-b` | 服务器 B (103.100.211.12) | ssl-combined（域名合并） | `DOMAIN` + `WWW_DOMAIN` |
 
-> 服务器 A（121.41.44.216，zhuochou.xyz / 卓筹商学院）已于 2026-10-22 废弃，配置已清理（备份在 `backup/server-a-cleanup-20261022/`）。
+> 历史测试机 `121.41.44.216`（旧域名 `zhuochou.xyz`）已于 2026-10-22 清理 Linux 部署配置（备份在 `backup/server-a-cleanup-20261022/`），其历史别名 `serverA` 已于 2026-12-23 从 `~/.ssh/config` 与仓内脚本/文档彻底移除；**当前服务器 A 为 Windows 生产机 `serverA-win`（204.12.234.50）**，配置见 `deploy.env.serverA-win`。
 
 使用方法：
 
@@ -336,7 +336,7 @@ PROJECT_BASE env    >  TOML projectBase    >  /www/wwwroot/project
 # 本地/虚拟机（首次使用）
 cp deploy.env.example deploy.env
 
-# 服务器 A/B 配置已创建（.gitignore），无需 cp
+# 服务器 B/C 配置已创建（.gitignore），无需 cp
 # 如需重建：参考 deploy.env.example 模板，填入对应服务器的域名和密码
 ```
 
@@ -344,12 +344,12 @@ cp deploy.env.example deploy.env
 
 ```bash
 # 方式一：--target 参数
-bash deploy.sh all --yes --target=server-a --ip=121.41.44.216
 bash deploy.sh all --yes --target=server-b
+bash deploy.sh all --yes --target=server-c
 
 # 方式二：环境变量
-DEPLOY_TARGET=server-a bash deploy.sh all --yes
 DEPLOY_TARGET=server-b bash deploy.sh all --yes
+DEPLOY_TARGET=server-c bash deploy.sh all --yes
 
 # 方式三：直接指定文件路径
 DEPLOY_ENV_FILE=/path/to/custom.env bash deploy.sh all --yes
@@ -493,8 +493,8 @@ location ^~ /api/ { ... }   # 在后
 2. **DNS**：在域名商处将裸域和 www 的 A 记录指向服务器 IP
 3. **SSL 证书**：按 [Phase 7b](docs/guide/deploy-from-scratch.md#phase-7b-ssl-证书--宝塔邮局申请域名部署) 流程申请
 4. **Nginx**：执行 `bash deploy.sh --nginx --target=server-b`
-5. **financial-api**：`bash deploy.sh financial-api --target=server-a`
-6. **QuantDinger**：`bash deploy.sh deepquant-backend --target=server-a`
+5. **financial-api**：`bash deploy.sh financial-api --target=server-b`
+6. **QuantDinger**：`bash deploy.sh deepquant-backend --target=server-b`
 7. **邮局**：按 [Phase 7b 步骤 3](docs/guide/deploy-from-scratch.md#3-配置宝塔邮局) 配置
 8. **重启**：`systemctl restart financial-api quantdinger-backend` + `nginx -s reload`
 

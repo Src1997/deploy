@@ -104,6 +104,18 @@ if (Test-Path $envFile) {
     }
 }
 $crawlerOn = ($appRole -ne 'api') -and $crawlerEnabled
+
+# --- crawler scheduler guard (enqueues flash_news / headline / news_detail_batch into arq) ---
+$sched = Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
+    Where-Object { $_.CommandLine -match 'app\.crawler scheduler' }
+if ($crawlerOn -and -not $sched) {
+    Start-Process -FilePath $py -ArgumentList '-m', 'app.crawler', 'scheduler' `
+        -WorkingDirectory $pkg -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $logs 'crawler-scheduler.out.log') `
+        -RedirectStandardError (Join-Path $logs 'crawler-scheduler.err.log')
+    Write-Output ("{0} crawler scheduler started" -f (Get-Date -Format s))
+}
+
 $stream = Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
     Where-Object { $_.CommandLine -match 'worker\.streaming' }
 if ($crawlerOn -and -not $stream) {

@@ -502,7 +502,7 @@ SMTP_PASSWORD="你的SMTP密码"
 DOMAIN="example.com"
 WWW_DOMAIN="www.example.com"
 APP_NAME="MyApp"
-SERVER_IP="<服务器IP>"  # B=103.100.211.12 / C=177.4.41.137；旧 A(121.41.44.216) 已于 2026-10-22 废弃
+SERVER_IP="<服务器IP>"  # B=103.100.211.12 / C=177.4.41.137；A=Windows 生产 204.12.234.50（走 pack.ps1/deploy-win-baota.ps1）；121.41.44.216 为历史测试机，serverA 别名已于 2026-12-23 移除
 
 sed -e "s|__PG_PASSWORD__|${PG_PASSWORD}|g" \
     -e "s|__REDIS_PASSWORD__|${REDIS_PASSWORD}|g" \
