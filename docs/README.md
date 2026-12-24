@@ -28,6 +28,7 @@
 | 磁盘满 / 后端挂 / PG recovery | [daily-ops.md § 常见故障排查 SOP](./guide/daily-ops.md#常见故障排查-sop) |
 | 日志治理与磁盘清理 | [daily-ops.md § 日志治理与磁盘清理](./guide/daily-ops.md#日志治理与磁盘清理) |
 | 新增 Python / FastAPI 后端 | [README.md § 新增 Python 后端](../README.md#新增-python--fastapi-后端) |
+| 客户本机 MT5 采集器自启/守护/换机复现 | [baota-win-manual.md §9.2](./baota-win-manual.md#92-客户本机采集器local-http自启与守护2026-12-24) |
 | 钩子泛化测试 | `bash tests/test-hook-generalization.sh`（WSL） |
 
 ## 排障档案

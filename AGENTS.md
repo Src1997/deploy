@@ -61,6 +61,8 @@ deploy/
       07-clone-source-data.sh # 源数据克隆
       08-cleanup-baota.sh     # 宝塔部署清场（通道切换/恢复初始状态；与 01 对位）
       sync-mt5.sh             # MT5 五表同步（C 服务器 cron）
+      mt5-local-collector-guard.py       # 客户本机采集器守护（60s 巡检 + 自动拉起，纯标准库）
+      install-mt5-local-collector.ps1    # 安装/卸载采集器交互计划任务或 Startup 兜底
       bootstrap-winvm.ps1     # Windows 初始化：站点/SPA+API+admin 槽位/Python 项目/PG 接管或 -SkipPG 校验/域名登记/自检
       log-audit.sh / log-hygiene.sh / setup-wireguard.sh
       wsl-*.ps1 / wsl-autostart.sh

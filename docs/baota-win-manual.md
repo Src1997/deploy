@@ -186,6 +186,60 @@ powershell -File C:\deploy\scripts\ops\register-mt5-task.ps1 `
 `/health` 必须看到 `accountsFromDb=true`、`dbPersistEnabled=true`、`uploaderEnabled=false`。
 MT5 桥必须与已登录桌面用户同会话；可断开 RDP，但不能注销 Windows。
 
+## 9.2 客户本机采集器（local-http）自启与守护（2026-12-24）
+
+`D:\mt5-local-collector`（9099/health → HTTP push 到 financial-api `/api/mt5-collector/ingest`）
+与服务器 DB 模式共用 MT5 IPC 约束：必须在**已登录桌面用户会话**运行，不能做成
+LocalSystem/Session 0 服务（`MT5BridgeService` 已弃用、保持 Disabled）。
+
+工具箱落位（随 `deploy` 仓库分发；**部署机 ≠ 目标机**，这两个脚本必须与安装包一起下发到目标机，安装器会把守护脚本落到目标机本地目录）：
+
+| 文件（工具箱源） | 作用 |
+|---|---|
+| `scripts/ops/mt5-local-collector-guard.py` | 守护脚本源：单实例互斥锁 + 每 60s 巡检 `/health`，异常退出自动拉起；token 从 `<root>\start_collector.bat` 运行时读取（不落 Git），保留 `NO_PROXY` 直连 WireGuard 内网；进程判活用 Toolhelp32 API（不用 `tasklist`/`sc.exe`，避免中文 Windows GBK 解码异常与安全策略拦截） |
+| `scripts/ops/install-mt5-local-collector.ps1` | 安装器：先把 guard 复制到目标机本地 `<InstallDir>`（默认 `<CollectorRoot>`，文件名 `mt5-local-collector-guard.py`），再注册交互计划任务或 Startup 兜底、立即拉起并等待 `/health`、支持卸载 |
+
+★**自包含红线**：任务/启动项只指向目标机本地副本 `<InstallDir>\mt5-local-collector-guard.py`，
+**绝不引用工具箱/构建机路径**（如 `D:\Workspace\deploy`）；下发后即使移走工具箱也不影响运行
+（对应 `AGENTS.md` #3 dist 自包含）。
+
+**安装（推荐，目标机管理员 PowerShell；任务与 `register-mt5-task.ps1` 同为 `/it` 交互令牌，不会落 Session 0）：**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\deploy\scripts\ops\install-mt5-local-collector.ps1
+# 非默认采集器目录追加 -CollectorRoot D:\mt5-local-collector；自定义守护脚本落位追加 -InstallDir <dir>
+```
+
+注册任务 `MT5LocalCollectorGuard`：AtLogOn 延迟 1 分钟 + 每 5 分钟重复、
+`Interactive` / `Highest`、有界失败重启；执行 `<root>\.venv\Scripts\pythonw.exe "<InstallDir>\mt5-local-collector-guard.py" --root <root> --loop`。
+成功后等待 `http://127.0.0.1:9099/health`（最多 60s），日志在 `<root>\logs\guard.log`。
+
+**无管理员权限时的兜底**（标准用户令牌无法注册计划任务）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\deploy\scripts\ops\install-mt5-local-collector.ps1 -UseStartupFallback
+```
+
+写入启动目录 `mt5-collector-autostart.bat`，登录后无窗口启动目标机本地的同一守护循环。
+★不要改回裸 `call start_collector.bat`：开机时终端未就绪或初始化失败会落到 `pause` 挂死，且无自愈。
+
+**卸载**：追加 `-Uninstall`（Startup 兜底需再加 `-UseStartupFallback`；加 `-RemoveDeployedScript` 一并删除本地守护副本）。
+
+**换机器复现顺序**：把 `install-mt5-local-collector.ps1` 与 `mt5-local-collector-guard.py` 一起下发到目标机 `C:\deploy\scripts\ops\` → 部署采集器本体到 `<root>`（含 `.venv`、
+`config/accounts.json`、含上报 token 的 `start_collector.bat`，均不入 Git）→ 登录 MT5 终端 →
+跑上面的安装命令 → 验证 `/health` 的 `mt5Initialized=true` 与 `logs\mt5_bridge.log` 中
+`push 上报成功`。
+
+**排障口径**：
+
+- `/health` 为 `mt5Initialized=false`：多为终端未启动/未登录，登录终端后守护会在下一轮自愈；
+  不要用强杀采集器的方式重启，会连带清掉终端登录态。必要时用 `accounts.json` 首账号执行
+  `mt5.initialize(path, login/server/password)` 重建会话再拉起采集器。
+- 日志 `(-6, 'Terminal: Authorization failed')` 对应账号凭据/授权失效，采集器会隔离该账号；
+  `_kill_stale_terminals` 会清理残留终端释放 MCP 端口 22346，属既有策略。
+- 上报令牌唯一真源是 `start_collector.bat`，轮换在管理后台重置后同步该文件即可，
+  无需改守护脚本或任务。
+
 ## 10. 新机初始化（2026-12-08 固化）
 
 新装 WinServer + 宝塔的机器，装机顺序：
