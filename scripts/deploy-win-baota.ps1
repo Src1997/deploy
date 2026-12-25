@@ -1491,11 +1491,12 @@ function Invoke-PythonDeploy {
     if (-not (channel_python_install -Id $Id -PkgDir $paths.PkgDir)) { return $false }
     if (-not (channel_python_restart -Id $Id)) { return $false }
 
-    # ── 10. 健康门（12 次 ×5s + 单次 5s 超时；失败自动回滚最近备份（D3））──
+    # ── 10. 健康门（默认 12 次 ×5s + 单次 5s 超时；HEALTH_ATTEMPTS 可按目标机启动耗时覆写；失败自动回滚最近备份（D3））──
     $healthUrl = [string]$comp.healthUrl
+    $healthAttempts = if ($script:Cfg['HEALTH_ATTEMPTS']) { [int]$script:Cfg['HEALTH_ATTEMPTS'] } else { 12 }
     if ($NoRestart) {
         W-Warn "-NoRestart：服务未启动，跳过健康门"
-    } elseif (-not (Invoke-HealthCheck -HealthUrl $healthUrl -Attempts 12 -DelaySec 5)) {
+    } elseif (-not (Invoke-HealthCheck -HealthUrl $healthUrl -Attempts $healthAttempts -DelaySec 5)) {
         $bakRoot = Join-Path (Join-Path $script:ProjectBase 'backup') $Id
         $hasBak = (Get-ChildItem $bakRoot -Directory -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0
         if ($hasBak) {
@@ -1667,7 +1668,8 @@ if ($RestartOnly) {
         if (channel_python_restart -Id $c.id) { $succeeded += $c.id } else { $failed += $c.id }
         $hurl = [string]$c.healthUrl
         if ($succeeded -contains $c.id -and $hurl) {
-            if (-not (Invoke-HealthCheck -HealthUrl $hurl -Attempts 12 -DelaySec 5)) {
+            $healthAttempts = if ($script:Cfg['HEALTH_ATTEMPTS']) { [int]$script:Cfg['HEALTH_ATTEMPTS'] } else { 12 }
+            if (-not (Invoke-HealthCheck -HealthUrl $hurl -Attempts $healthAttempts -DelaySec 5)) {
                 $succeeded = @($succeeded | Where-Object { $_ -ne $c.id })
                 $failed += $c.id
             }
